@@ -1,0 +1,13 @@
+# Secrets and per-machine state: never commit these.
+keys/
+.env
+.env.*
+!.env.example
+state/
+
+# Build output
+target/
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
