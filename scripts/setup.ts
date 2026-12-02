@@ -36,6 +36,12 @@ import { connectIka, createDWallet, dWalletFromJson, dWalletToJson, prepareUser 
 import { send } from '../apps/server/src/solana.ts';
 
 const fresh = process.argv.includes('--fresh');
+
+// Test networks are flaky at times. Every step is saved, so a re-run continues.
+process.on('uncaughtException', (err) => {
+	console.error(`\n✗ ${err.message.split('\n')[0]}\n\nRun \`npm run setup\` again: it continues where it stopped.`);
+	process.exit(1);
+});
 const step = (text: string) => console.log(`\n▸ ${text}`);
 const ok = (text: string) => console.log(`  ✓ ${text}`);
 

@@ -12,7 +12,7 @@
   },
   "scripts": {
     "build:program": "cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/treasury-rules/Cargo.toml -- --features devnet-pre-alpha",
-    "build:program:test": "cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/treasury-rules/Cargo.toml",
+    "build:program:test": "cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/treasury-rules/Cargo.toml --sbf-out-dir target/test-build",
     "idl": "mkdir -p target/idl && anchor idl build -p treasury-rules -o target/idl/treasury_rules.json && cp target/idl/treasury_rules.json packages/core/src/idl/treasury_rules.json",
     "test:program": "npm run build:program:test && cargo test -p treasury-rules",
     "test": "npm run test -w @treasury/core && npm run test -w @treasury/server",

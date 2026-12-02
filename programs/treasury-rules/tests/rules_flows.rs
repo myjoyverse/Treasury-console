@@ -13,7 +13,7 @@ use treasury_rules as tr;
 
 const PROGRAM_SO: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../target/deploy/treasury_rules.so"
+    "/../../target/test-build/treasury_rules.so"
 );
 
 const LAMPORTS_PER_SOL: u128 = 1_000_000_000;
