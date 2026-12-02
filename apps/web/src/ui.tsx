@@ -63,11 +63,13 @@ export function PageHead({ title, children }: { title: string; children?: ReactN
 const STATUS: Record<PaymentStatus, [string, string]> = {
 	'needs-approval': ['Waiting for approval', 'held'],
 	ready: ['Approved, sending', 'allowed'],
+	waiting: ['Waiting to send', 'held'],
 	signing: ['Sending', 'allowed'],
 	sent: ['Sent', 'allowed'],
 	blocked: ['Blocked', 'blocked'],
 	rejected: ['Rejected', 'blocked'],
 	failed: ['Could not send', 'blocked'],
+	cancelled: ['Cancelled', 'blocked'],
 };
 
 export function StatusWord({ status }: { status: PaymentStatus }) {
@@ -117,5 +119,52 @@ export function Link({ to, children, current }: { to: string; children: ReactNod
 		>
 			{children}
 		</a>
+	);
+}
+
+/** "in 23 minutes", "in 1 hour 5 minutes", "now": time left until `at`, refreshing itself. */
+export function useTimeLeft(at: number | null): string | null {
+	const [now, setNow] = useState(Date.now());
+	useEffect(() => {
+		if (at === null) return;
+		const t = setInterval(() => setNow(Date.now()), 1000);
+		return () => clearInterval(t);
+	}, [at]);
+	if (at === null) return null;
+	const s = Math.max(0, Math.round((at - now) / 1000));
+	if (s === 0) return 'now';
+	const d = Math.floor(s / 86400);
+	const h = Math.floor((s % 86400) / 3600);
+	const m = Math.floor((s % 3600) / 60);
+	const parts = d > 0 ? [[d, 'day'], [h, 'hour']] : h > 0 ? [[h, 'hour'], [m, 'minute']] : m > 0 ? [[m, 'minute']] : [[s, 'second']];
+	return `in ${parts
+		.filter(([n]) => (n as number) > 0)
+		.map(([n, w]) => `${n} ${w}${n === 1 ? '' : 's'}`)
+		.join(' ')}`;
+}
+
+/** A wait in plain words: "1 hour", "90 minutes", "2 days". */
+export function duration(seconds: number): string {
+	for (const [size, word] of [
+		[86400, 'day'],
+		[3600, 'hour'],
+		[60, 'minute'],
+	] as const) {
+		if (seconds >= size && seconds % size === 0) {
+			const n = seconds / size;
+			return `${n} ${word}${n === 1 ? '' : 's'}`;
+		}
+	}
+	const m = Math.round(seconds / 60);
+	return `${m} minute${m === 1 ? '' : 's'}`;
+}
+
+/** The time a payment will be sent, and how long until then. */
+export function SendsAt({ at }: { at: number }) {
+	const left = useTimeLeft(at);
+	return (
+		<span>
+			Sends at {when(at)} ({left === 'now' ? 'any moment now' : left})
+		</span>
 	);
 }

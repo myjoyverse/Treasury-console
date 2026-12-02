@@ -44,6 +44,83 @@
       ]
     },
     {
+      "name": "cancel_with_key",
+      "docs": [
+        "Cancel an approved payment before it is sent, for example during its",
+        "time lock. Admins and approvers can cancel, even while frozen."
+      ],
+      "discriminator": [
+        239,
+        105,
+        238,
+        160,
+        119,
+        0,
+        217,
+        142
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "relations": [
+            "payment"
+          ]
+        },
+        {
+          "name": "payment",
+          "writable": true
+        },
+        {
+          "name": "member",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "cancel_with_passkey",
+      "docs": [
+        "Cancel an approved payment with a passkey: the instruction before this",
+        "one must check the passkey's assertion over the cancel challenge."
+      ],
+      "discriminator": [
+        96,
+        189,
+        150,
+        141,
+        91,
+        141,
+        192,
+        28
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "relations": [
+            "payment"
+          ]
+        },
+        {
+          "name": "payment",
+          "writable": true
+        },
+        {
+          "name": "instructions",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "member_index",
+          "type": "u8"
+        },
+        {
+          "name": "client_data_json",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
       "name": "create_org",
       "docs": [
         "Create an organization with its first members. The creator must be one",
@@ -715,6 +792,19 @@
       ]
     },
     {
+      "name": "PaymentCancelled",
+      "discriminator": [
+        137,
+        140,
+        226,
+        59,
+        55,
+        152,
+        253,
+        179
+      ]
+    },
+    {
       "name": "PaymentDecided",
       "discriminator": [
         116,
@@ -943,6 +1033,16 @@
       "code": 6029,
       "name": "Overflow",
       "msg": "Arithmetic overflow"
+    },
+    {
+      "code": 6030,
+      "name": "TimeLocked",
+      "msg": "The payment's time lock has not ended"
+    },
+    {
+      "code": 6031,
+      "name": "NotCancellable",
+      "msg": "Only an approved payment that has not been sent can be cancelled"
     }
   ],
   "types": [
@@ -1475,6 +1575,64 @@
           {
             "name": "voucher_count",
             "type": "u8"
+          },
+          {
+            "name": "delay_rule_index",
+            "docs": [
+              "The time lock that applies, if any (255 when none)."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "delay_rule_name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "delay_seconds",
+            "type": "u32"
+          },
+          {
+            "name": "release_at",
+            "docs": [
+              "When the payment may be sent: set when it is fully approved. 0 before."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "cancelled_by",
+            "docs": [
+              "Who cancelled it, when cancelled."
+            ],
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PaymentCancelled",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "payment",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "via_passkey",
+            "type": "bool"
           }
         ]
       }
@@ -1515,6 +1673,13 @@
           {
             "name": "status",
             "type": "u8"
+          },
+          {
+            "name": "release_at",
+            "docs": [
+              "When it may be sent, once fully approved; else 0."
+            ],
+            "type": "i64"
           }
         ]
       }
@@ -1572,6 +1737,26 @@
           {
             "name": "approvals_needed",
             "type": "u8"
+          },
+          {
+            "name": "delay_seconds",
+            "type": "u32"
+          },
+          {
+            "name": "delay_rule_name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "release_at",
+            "docs": [
+              "When it may be sent, if it was allowed at once; else 0."
+            ],
+            "type": "i64"
           }
         ]
       }
@@ -1736,7 +1921,7 @@
           {
             "name": "outcome",
             "docs": [
-              "0 = allow, 1 = needs approval, 2 = block."
+              "0 = allow, 1 = needs approval, 2 = block, 3 = time lock."
             ],
             "type": "u8"
           },
@@ -1746,6 +1931,13 @@
               "For \"needs approval\": how many approvals."
             ],
             "type": "u8"
+          },
+          {
+            "name": "delay_seconds",
+            "docs": [
+              "For \"time lock\": how long a payment waits after its last approval."
+            ],
+            "type": "u32"
           },
           {
             "name": "limits",

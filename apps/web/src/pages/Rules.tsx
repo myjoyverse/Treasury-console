@@ -3,7 +3,15 @@
  * order the rules are checked. The rule's name is what people see when the
  * rule stops a payment.
  */
-import { type ApprovedRecipient, type Chain, CHAINS, type RuleTemplate, SYMBOL } from '@treasury/core';
+import {
+	type ApprovedRecipient,
+	type Chain,
+	CHAINS,
+	type RuleTemplate,
+	SYMBOL,
+	TIME_LOCK_MAX_SECONDS,
+	TIME_LOCK_MIN_SECONDS,
+} from '@treasury/core';
 import { Fragment, useEffect, useState } from 'react';
 
 import { useConsole } from '../App.tsx';
@@ -26,6 +34,12 @@ const NEW_RULE: Record<RuleTemplate['template'], () => RuleTemplate> = {
 		name: 'Second approval for large payments',
 		thresholds: { solana: '1', ethereum: '0.1', bitcoin: '0.005' },
 		approvals: 2,
+	}),
+	'time-lock': () => ({
+		template: 'time-lock',
+		name: 'Wait a day on large payments',
+		thresholds: { solana: '5', ethereum: '0.5', bitcoin: '0.02' },
+		delaySeconds: 24 * 60 * 60,
 	}),
 };
 
@@ -108,6 +122,8 @@ export function Rules() {
 					</ol>
 					<p className="otherwise">
 						{draft.length === 0 ? 'With no rules, every payment is sent.' : 'If no rule applies, the payment is sent.'}
+						{draft.some((r) => r.template === 'time-lock') &&
+							' Waiting periods apply on top of the other rules, wherever they are in the list; if two apply, the longer wait counts.'}
 					</p>
 
 					{isAdmin && draft.length < MAX_RULES && (
@@ -121,6 +137,9 @@ export function Rules() {
 							</button>
 							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['approval-over-threshold']()])}>
 								Second approval above an amount
+							</button>
+							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['time-lock']()])}>
+								Wait before sending large payments
 							</button>
 						</div>
 					)}
@@ -172,13 +191,16 @@ export function Rules() {
 function ruleProblems(r: RuleTemplate, approvers: number): string[] {
 	const out: string[] = [];
 	if (!r.name.trim()) out.push('give it a name');
-	const amounts = r.template === 'per-payment-limit' ? r.limits : r.template === 'approval-over-threshold' ? r.thresholds : null;
+	const amounts = r.template === 'per-payment-limit' ? r.limits : r.template === 'approved-recipients-only' ? null : r.thresholds;
 	if (amounts) {
 		const set = Object.values(amounts).filter((v) => v !== undefined && v !== '');
 		if (set.length === 0) out.push('fill in at least one amount');
 		if (set.some((v) => !/^\d+(\.\d+)?$/.test(v!) || Number(v) < 0)) out.push('amounts must be plain numbers, like 0.5');
 	}
 	if (r.template === 'approved-recipients-only' && r.chains.length === 0) out.push('pick at least one network');
+	if (r.template === 'time-lock' && !(r.delaySeconds >= TIME_LOCK_MIN_SECONDS && r.delaySeconds <= TIME_LOCK_MAX_SECONDS)) {
+		out.push('the wait must be between 1 minute and 7 days');
+	}
 	if (r.template === 'approval-over-threshold' && (r.approvals < 1 || r.approvals > approvers)) {
 		out.push(`the number of approvals must be between 1 and ${approvers}, the number of people who can approve`);
 	}
@@ -225,6 +247,20 @@ function RuleSentence({
 			</p>
 		);
 	}
+	if (rule.template === 'time-lock') {
+		return (
+			<>
+				<p className="sentence">
+					<span className="verdict held">Wait</span> <Delay seconds={rule.delaySeconds} onChange={(delaySeconds) => onChange({ ...rule, delaySeconds })} />{' '}
+					before sending any payment over{' '}
+					<Amounts values={rule.thresholds} onChange={(thresholds) => onChange({ ...rule, thresholds })} prices={prices} />.
+				</p>
+				<p className="small muted" style={{ marginTop: '0.25rem' }}>
+					The wait starts once the payment is fully approved. During the wait, any admin or approver can cancel it.
+				</p>
+			</>
+		);
+	}
 	return (
 		<p className="sentence">
 			<span className="verdict held">Hold</span> any payment over{' '}
@@ -242,6 +278,37 @@ function RuleSentence({
 			</select>{' '}
 			approved it. The person who asks for the payment counts as one approval.
 		</p>
+	);
+}
+
+const UNITS = [
+	{ seconds: 60, one: 'minute', many: 'minutes' },
+	{ seconds: 3600, one: 'hour', many: 'hours' },
+	{ seconds: 86400, one: 'day', many: 'days' },
+] as const;
+
+/** A wait as a number and a unit: "24 hours". */
+function Delay({ seconds, onChange }: { seconds: number; onChange: (s: number) => void }) {
+	const initial = [...UNITS].reverse().find((u) => seconds % u.seconds === 0) ?? UNITS[0];
+	const [unit, setUnit] = useState<number>(initial.seconds);
+	const [text, setText] = useState(String(seconds / initial.seconds));
+	const apply = (t: string, u: number) => {
+		setText(t);
+		setUnit(u);
+		const n = Number(t);
+		onChange(Number.isFinite(n) && n > 0 ? Math.round(n * u) : 0);
+	};
+	return (
+		<>
+			<input className="amount" style={{ width: '4.5rem' }} inputMode="numeric" aria-label="How long to wait" value={text} onChange={(e) => apply(e.target.value, unit)} />{' '}
+			<select aria-label="Unit" value={unit} onChange={(e) => apply(text, Number(e.target.value))}>
+				{UNITS.map((u) => (
+					<option key={u.seconds} value={u.seconds}>
+						{Number(text) === 1 ? u.one : u.many}
+					</option>
+				))}
+			</select>
+		</>
 	);
 }
 

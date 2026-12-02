@@ -238,6 +238,7 @@ fn setup() -> (DWalletTestContext, Org) {
             chains: 0b111,
             outcome: tr::rules::OUTCOME_BLOCK,
             approvals: 0,
+            delay_seconds: 0,
             limits: [0; 3],
             name: name("Approved recipients only"),
         },
@@ -246,6 +247,7 @@ fn setup() -> (DWalletTestContext, Org) {
             chains: 0b111,
             outcome: tr::rules::OUTCOME_BLOCK,
             approvals: 0,
+            delay_seconds: 0,
             limits: [10 * LAMPORTS_PER_SOL, WEI_PER_ETH, 10_000_000],
             name: name("Per-payment limit"),
         },
@@ -254,6 +256,7 @@ fn setup() -> (DWalletTestContext, Org) {
             chains: 0b111,
             outcome: tr::rules::OUTCOME_NEEDS_APPROVAL,
             approvals: 2,
+            delay_seconds: 0,
             limits: [LAMPORTS_PER_SOL, WEI_PER_ETH / 10, 1_000_000],
             name: name("Large payments need 2 of 3"),
         },
@@ -400,6 +403,46 @@ fn passkey_instructions(
     challenge: [u8; 32],
     approve: bool,
 ) -> Vec<Instruction> {
+    passkey_then(key, challenge, |client_data_json| {
+        ix(
+            tr::accounts::DecideWithPasskey {
+                org: apk(&o.org),
+                payment: apk(payment),
+                instructions: apk(&Pubkey::new_from_array(solana_instructions_sysvar_id())),
+            },
+            tr::instruction::DecideWithPasskey { member_index, approve, client_data_json },
+            vec![],
+        )
+    })
+}
+
+fn passkey_cancel_instructions(
+    o: &Org,
+    key: &p256::ecdsa::SigningKey,
+    member_index: u8,
+    payment: &Pubkey,
+    challenge: [u8; 32],
+) -> Vec<Instruction> {
+    passkey_then(key, challenge, |client_data_json| {
+        ix(
+            tr::accounts::DecideWithPasskey {
+                org: apk(&o.org),
+                payment: apk(payment),
+                instructions: apk(&Pubkey::new_from_array(solana_instructions_sysvar_id())),
+            },
+            tr::instruction::CancelWithPasskey { member_index, client_data_json },
+            vec![],
+        )
+    })
+}
+
+/// A WebAuthn assertion by `key` over `challenge`, as a browser makes it:
+/// the secp256r1 precompile instruction that checks it, then `then`.
+fn passkey_then(
+    key: &p256::ecdsa::SigningKey,
+    challenge: [u8; 32],
+    then: impl FnOnce(Vec<u8>) -> Instruction,
+) -> Vec<Instruction> {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge);
     let client_data = format!(
@@ -431,20 +474,7 @@ fn passkey_instructions(
         accounts: vec![],
         data,
     };
-    let decide = ix(
-        tr::accounts::DecideWithPasskey {
-            org: apk(&o.org),
-            payment: apk(payment),
-            instructions: apk(&Pubkey::new_from_array(solana_instructions_sysvar_id())),
-        },
-        tr::instruction::DecideWithPasskey {
-            member_index,
-            approve,
-            client_data_json: client_data.into_bytes(),
-        },
-        vec![],
-    );
-    vec![precompile, decide]
+    vec![precompile, then(client_data.into_bytes())]
 }
 
 fn solana_instructions_sysvar_id() -> [u8; 32] {
@@ -774,4 +804,195 @@ fn freeze_blocks_payments_and_approvals_until_an_admin_unfreezes() {
     );
     admin_action(&mut ctx, &o, &o.admin, tr::instruction::Unfreeze {}).unwrap();
     execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &ready, [1; 32], vec![]).unwrap();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Time lock
+// ═══════════════════════════════════════════════════════════════════
+
+const HOUR: u32 = 3600;
+
+fn time_lock_rule(delay_seconds: u32) -> tr::Rule {
+    tr::Rule {
+        kind: tr::rules::KIND_AMOUNT_ABOVE,
+        chains: 0b111,
+        outcome: tr::rules::OUTCOME_TIME_LOCK,
+        approvals: 0,
+        delay_seconds,
+        // Over 0.5 SOL, 0.05 ETH or 0.005 BTC.
+        limits: [LAMPORTS_PER_SOL / 2, WEI_PER_ETH / 20, 500_000],
+        name: name("Wait an hour on large payments"),
+    }
+}
+
+/// Add a rule after the existing ones.
+fn add_rule(ctx: &mut DWalletTestContext, o: &Org, rule: tr::Rule) -> Result<(), String> {
+    let org: tr::Org = read(ctx, &o.org);
+    let mut rules: Vec<tr::Rule> = org.rules[..org.rule_count as usize].to_vec();
+    rules.push(rule);
+    admin_action(ctx, o, &o.admin, tr::instruction::SetRules { new_rules: rules })
+}
+
+fn now(ctx: &DWalletTestContext) -> i64 {
+    ctx.svm.get_sysvar::<anchor_lang::prelude::Clock>().unix_timestamp
+}
+
+fn advance_clock(ctx: &mut DWalletTestContext, seconds: i64) {
+    let mut clock = ctx.svm.get_sysvar::<anchor_lang::prelude::Clock>();
+    clock.unix_timestamp += seconds;
+    ctx.svm.set_sysvar(&clock);
+}
+
+fn cancel_with_key(ctx: &mut DWalletTestContext, o: &Org, member: &Keypair, payment: &Pubkey) -> Result<(), String> {
+    send(
+        ctx,
+        &[member],
+        &[ix(
+            tr::accounts::DecideWithKey { org: apk(&o.org), payment: apk(payment), member: kp(member) },
+            tr::instruction::CancelWithKey {},
+            vec![],
+        )],
+    )
+}
+
+#[test]
+fn time_lock_starts_after_the_last_approval_and_refuses_an_early_send() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, time_lock_rule(HOUR)).unwrap();
+
+    // 2 SOL: needs a second approval (over 1 SOL) and a time lock (over 0.5 SOL).
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 2 * LAMPORTS_PER_SOL)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_NEEDS_APPROVAL, "a time lock adds to the other rules");
+    assert_eq!(&p.rule_name[..26], b"Large payments need 2 of 3");
+    assert_eq!(p.delay_seconds, HOUR);
+    assert_eq!(p.delay_rule_index, 3);
+    assert_eq!(&p.delay_rule_name[..30], b"Wait an hour on large payments");
+    assert_eq!(p.release_at, 0, "the wait has not started");
+
+    // The wait starts at the last approval, not at the request.
+    advance_clock(&mut ctx, 5000);
+    decide_with_key(&mut ctx, &o, &o.carol, &payment, true).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.release_at, now(&ctx) + HOUR as i64);
+
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, [1; 32], vec![]),
+        err_code(tr::TreasuryError::TimeLocked),
+    );
+    advance_clock(&mut ctx, HOUR as i64 - 1);
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, [2; 32], vec![]),
+        err_code(tr::TreasuryError::TimeLocked),
+    );
+    advance_clock(&mut ctx, 1);
+    execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, [3; 32], vec![]).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_SIGNING);
+}
+
+#[test]
+fn time_lock_applies_to_payments_the_rules_allow_at_once() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, time_lock_rule(HOUR)).unwrap();
+    // 0.6 SOL: no approval needed (under 1 SOL), but over the 0.5 SOL time lock.
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 6 * LAMPORTS_PER_SOL / 10)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.release_at, now(&ctx) + HOUR as i64);
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, [1; 32], vec![]),
+        err_code(tr::TreasuryError::TimeLocked),
+    );
+
+    // Under every threshold: no time lock.
+    let small = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 1000)).unwrap();
+    let p: tr::Payment = read(&ctx, &small);
+    assert_eq!(p.delay_seconds, 0);
+    assert_eq!(p.delay_rule_index, tr::NO_TIME_LOCK);
+    execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &small, [2; 32], vec![]).unwrap();
+
+    // A blocked payment carries no time lock.
+    let blocked = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &[1u8; 32], 6 * LAMPORTS_PER_SOL / 10)).unwrap();
+    let p: tr::Payment = read(&ctx, &blocked);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.delay_seconds, 0);
+}
+
+#[test]
+fn the_longest_matching_time_lock_wins() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, time_lock_rule(HOUR)).unwrap();
+    let mut day = time_lock_rule(24 * HOUR);
+    day.limits = [5 * LAMPORTS_PER_SOL, WEI_PER_ETH, 10_000_000];
+    day.name = name("Wait a day on very large ones");
+    add_rule(&mut ctx, &o, day).unwrap();
+
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 6 * LAMPORTS_PER_SOL)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.delay_seconds, 24 * HOUR);
+    assert_eq!(p.delay_rule_index, 4);
+}
+
+#[test]
+fn an_approver_can_cancel_during_the_wait_with_a_passkey() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, time_lock_rule(HOUR)).unwrap();
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 6 * LAMPORTS_PER_SOL / 10)).unwrap();
+
+    // An approval assertion cannot be used to cancel.
+    let wrong = tr::decision_challenge(&apk(&payment), true);
+    expect_error(
+        send(&mut ctx, &[], &passkey_cancel_instructions(&o, &o.bob_passkey, 1, &payment, wrong)),
+        err_code(tr::TreasuryError::ChallengeMismatch),
+    );
+
+    let challenge = tr::action_challenge(&apk(&payment), b"cancel:");
+    send(&mut ctx, &[], &passkey_cancel_instructions(&o, &o.bob_passkey, 1, &payment, challenge)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_CANCELLED);
+    assert_eq!(p.cancelled_by, 1);
+
+    // Never sent, even after the wait.
+    advance_clock(&mut ctx, HOUR as i64);
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, [1; 32], vec![]),
+        err_code(tr::TreasuryError::NotReady),
+    );
+    expect_error(cancel_with_key(&mut ctx, &o, &o.carol, &payment), err_code(tr::TreasuryError::NotCancellable));
+}
+
+#[test]
+fn who_can_cancel_and_when() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, time_lock_rule(HOUR)).unwrap();
+    let waiting = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 6 * LAMPORTS_PER_SOL / 10)).unwrap();
+    let held = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 2 * LAMPORTS_PER_SOL)).unwrap();
+
+    let outsider = ctx.new_funded_keypair();
+    expect_error(cancel_with_key(&mut ctx, &o, &outsider, &waiting), err_code(tr::TreasuryError::UnknownMember));
+    expect_error(cancel_with_key(&mut ctx, &o, &o.auditor, &waiting), err_code(tr::TreasuryError::NotAllowedForRole));
+    // A payment still waiting for approval is rejected, not cancelled.
+    expect_error(cancel_with_key(&mut ctx, &o, &o.carol, &held), err_code(tr::TreasuryError::NotCancellable));
+
+    // Cancelling works while frozen: it only ever stops a payment.
+    admin_action(&mut ctx, &o, &o.bob, tr::instruction::Freeze {}).unwrap();
+    cancel_with_key(&mut ctx, &o, &o.carol, &waiting).unwrap();
+    let p: tr::Payment = read(&ctx, &waiting);
+    assert_eq!(p.status, tr::STATUS_CANCELLED);
+    assert_eq!(p.cancelled_by, 2);
+}
+
+#[test]
+fn time_lock_rules_are_checked() {
+    let (mut ctx, o) = setup();
+    for bad in [59, 7 * 24 * HOUR + 1] {
+        expect_error(add_rule(&mut ctx, &o, time_lock_rule(bad)), err_code(tr::TreasuryError::InvalidRule));
+    }
+    let mut not_a_lock = time_lock_rule(HOUR);
+    not_a_lock.outcome = tr::rules::OUTCOME_BLOCK;
+    expect_error(add_rule(&mut ctx, &o, not_a_lock), err_code(tr::TreasuryError::InvalidRule));
+    add_rule(&mut ctx, &o, time_lock_rule(60)).unwrap();
+    add_rule(&mut ctx, &o, time_lock_rule(7 * 24 * HOUR)).unwrap();
 }
