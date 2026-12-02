@@ -1,0 +1,47 @@
+[package]
+name = "treasury-rules"
+description = "Prototype rules program for the treasury console (devnet pre-alpha only, not audited, not secure)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+anchor-lang = "=1.2.2"
+# Pinned to the ika pre-alpha commit this prototype was written against.
+ika-dwallet-anchor = { git = "https://github.com/dwallet-labs/ika-pre-alpha", rev = "668960209803670bdce574c7e4ca9e3359b235ad" }
+ripemd = { version = "0.1", default-features = false }
+solana-instructions-sysvar = "3"
+solana-keccak-hasher = { version = "3", features = ["sha3"] }
+solana-sha256-hasher = { version = "3", features = ["sha2"] }
+
+[build-dependencies]
+bs58 = "0.5"
+
+[dev-dependencies]
+ika-dwallet-litesvm-test = { git = "https://github.com/dwallet-labs/ika-pre-alpha", rev = "668960209803670bdce574c7e4ca9e3359b235ad" }
+solana-keypair = "^3.1"
+solana-signer = "^3.0"
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
+k256 = "0.13"
+sha3 = "0.10"
+base64 = "0.22"
+litesvm = { version = "0.16", features = ["precompiles"] }
+
+[features]
+default = []
+# Build for the Solana devnet pre-alpha: the only ika program this program calls.
+devnet-pre-alpha = ["ika-dwallet-anchor/devnet-pre-alpha"]
+no-entrypoint = []
+cpi = ["no-entrypoint"]
+idl-build = ["anchor-lang/idl-build"]
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = [
+    'cfg(target_os, values("solana"))',
+    'cfg(feature, values("custom-heap", "custom-panic", "anchor-debug", "no-log-ix-name", "anchor-debug"))',
+]

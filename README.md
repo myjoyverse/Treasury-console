@@ -1,0 +1,191 @@
+# Treasury console (prototype)
+
+A console for a finance team to run a crypto treasury under written rules: who
+can pay, how much, to whom, and when a second person must approve. Approvers
+approve from their phone with a passkey (fingerprint or face unlock).
+
+**This is a prototype on test networks.** It uses Solana devnet, Ethereum
+Sepolia and Bitcoin testnet4, where coins are free and worthless. It is not
+secure and must never hold real money. The page "Who controls what" in the
+console explains why.
+
+It runs on the public [ika devnet pre-alpha](https://github.com/dwallet-labs/ika-pre-alpha).
+Until the ika policy engine is available, the rules live in our own small
+Solana program (`programs/treasury-rules`). Every screen talks to the rules
+through one interface, `TreasuryRules` in `packages/core/src/rules.ts`, so the
+policy engine can replace the program later without changing the screens.
+
+## What you need
+
+| Tool | Why | Install |
+| --- | --- | --- |
+| Node.js 22.12 or newer | Runs everything | [nodejs.org](https://nodejs.org) |
+| Rust | Builds the rules program | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| Solana CLI (Agave) | Deploys the rules program | `sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"` |
+| cloudflared | Lets your phone reach the console (passkeys need https) | macOS: `brew install cloudflared`. Others: [Cloudflare's downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
+| A phone with passkeys | Approving payments | iPhone (iOS 16+) or Android 9+ with a screen lock |
+
+You do not need Anchor or any wallet app.
+
+## From a clean start: the seven steps
+
+### 0. Install and set up
+
+```sh
+git clone https://github.com/myjoyverse/treasury-console.git
+cd treasury-console
+npm install
+npm run setup
+```
+
+The first run creates test keys in `keys/` (git ignores it) and prints the
+backend's address. It needs about 6 devnet SOL to deploy the rules program.
+If the automatic top-up fails (the public faucet is often busy), get devnet SOL
+at [faucet.solana.com](https://faucet.solana.com) for the printed address, then
+run `npm run setup` again.
+
+Setup then builds and deploys the rules program, creates two wallets on the
+ika network (one for Solana, one shared by Ethereum and Bitcoin), and puts 0.5
+devnet SOL in the treasury. It takes a few minutes the first time. You can run
+it again at any time: it skips what is already done.
+
+Then start the console:
+
+```sh
+npm run dev
+```
+
+and open <http://localhost:5173>.
+
+### 1. Create the organization
+
+Name the organization and its three people: you (admin), an approver and an
+auditor. This browser becomes your admin console. Creating the organization
+also hands both wallets over to the rules program, so from then on nothing can
+be signed for the treasury unless the rules allow it.
+
+Tip: on the People page, download your console key and keep it safe. Without
+it, a new browser can only look.
+
+### 2. See the balances
+
+The Overview shows the treasury's balance on each network, with an approximate
+dollar value (today's price of the real coin, for scale). Solana already has
+0.5 test SOL. To try Ethereum and Bitcoin too, copy each deposit address from
+the Overview and request test coins:
+
+- Ethereum Sepolia: [Google Cloud faucet](https://cloud.google.com/application/web3/faucet/ethereum/sepolia)
+- Bitcoin testnet4: [mempool.space faucet](https://mempool.space/testnet4/faucet)
+
+### 3. Write the three rules
+
+On the Rules page, add a pretend supplier as an approved recipient. To get an
+address, run `npm run demo-addresses` and use the Solana line; name it "Acme
+Supplies". Then add three rules, in this order:
+
+1. **Approved recipients only**: block payments to anyone not on the list.
+2. **Limit per payment**: for example, block anything over 0.2 SOL.
+3. **Second approval above an amount**: for example, hold anything over
+   0.01 SOL until two people have approved it.
+
+Rules are checked from the top; the first one that applies decides. Save.
+
+### 4. Send three payments
+
+On the Payments page, while you fill in a payment, a line under the form says
+what the rules will do. Request:
+
+- **Allowed**: 0.005 SOL to Acme Supplies. It is sent within a minute or two.
+- **Held**: 0.05 SOL to Acme Supplies. It waits for a second approval.
+- **Blocked**: 0.005 SOL to an address that is not on the list (run
+  `npm run demo-addresses` again for one).
+
+A Solana address that has never held SOL can only receive 0.001 SOL or more.
+
+### 5. Approve the held payment on a phone
+
+In a second terminal, run:
+
+```sh
+npm run phone
+```
+
+and keep it running. It gives the console a temporary https address that your
+phone can reach. On the People page, choose **Set up their phone** next to the
+approver. Scan the code with the phone's camera, open the link and create a
+passkey. Back on the People page, **Accept passkey**.
+
+On the phone, go to approvals, open the held payment and approve it with your
+fingerprint or face. The payment is sent within a minute or two.
+
+The phone address changes each time `npm run phone` restarts, and a passkey
+belongs to one address. After a restart, set up the phone again.
+
+### 6. See why a payment was blocked
+
+Open the blocked payment on the Payments page. It names the rule that stopped
+it, and what to do next.
+
+### 7. Read the history
+
+The History page lists every rule, change, approval and payment, newest first,
+read from the public record the rules program writes.
+
+### Freeze
+
+On the Overview, **Freeze all payments** stops every outgoing payment at once,
+including ones already approved. Admins and approvers can freeze; only admins
+can unfreeze.
+
+## When the ika pre-alpha is reset
+
+The pre-alpha is wiped from time to time, and the treasury's wallets disappear
+with it. Run `npm run setup` again: it notices, makes new wallets, and the
+console asks you to create the organization again. If ika moves to a new
+program address, put it in `.env` as `IKA_PROGRAM_ID` first.
+
+To start over on purpose: `npm run setup -- --fresh`.
+
+## Tests
+
+```sh
+npm run test:program   # the rules program: 19 offline tests, including one per rule flow
+npm test               # shared code: the exact bytes each network signs
+npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
+```
+
+The devnet test creates an organization (or reuses it), sets the three rules,
+sends an allowed payment, approves a held one with a simulated passkey, and
+checks a blocked one and the history. It uses Solana only, because Ethereum and
+Bitcoin need faucet coins first.
+
+## How it fits together
+
+```
+browser console ──┐                       ┌── rules program (Solana devnet)
+                  ├── backend (this computer) ──┤
+phone (passkey) ──┘                       └── ika devnet pre-alpha ── Sepolia / testnet4 / devnet
+```
+
+- `programs/treasury-rules`: the rules program. It keeps members, rules and
+  approved recipients, decides each payment, records approvals, and only then
+  issues the signing approvals ika checks. It builds the exact transfer to be
+  signed from the approved payment, and ika signs only that transfer.
+- `packages/core`: shared code. `rules.ts` is the one interface every screen
+  uses. `program.ts` talks to the rules program; `chains/` builds each
+  network's transfer.
+- `apps/server`: the backend. It pays network fees, asks ika to sign payments
+  the rules have cleared, and sends them. It never signs as a member.
+- `apps/web`: the console and the phone pages. `src/rules.ts` is the console's
+  implementation of the interface.
+- `scripts/setup.ts`: the setup script.
+
+## Limits of this prototype
+
+- Not secure: the ika pre-alpha can sign anything, the backend holds the test
+  keys, and whoever holds the backend's key can replace the rules program.
+- One organization per setup; each wallet can belong to one organization.
+- Native coins only (SOL, ETH, BTC). Limits are in coin units.
+- Bitcoin payments use at most four of the wallet's coins.
+- Network fees are capped (0.005 ETH, 50,000 satoshis); while fees are higher,
+  payment requests on that network are refused.

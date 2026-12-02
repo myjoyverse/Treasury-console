@@ -1,0 +1,192 @@
+/**
+ * End to end on devnet, through the backend's HTTP API, the way the console
+ * and the phone use it. Needs `npm run setup` and a running backend
+ * (`npm run start -w @treasury/server`). Takes a few minutes.
+ *
+ *   npm run test:devnet -w @treasury/server
+ *
+ * Solana only: Ethereum and Bitcoin payments need faucet coins first.
+ * The organization is created once and reused, because each wallet can
+ * belong to one organization. The test's admin key is kept in
+ * state/e2e-admin.json.
+ */
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { p256 } from '@noble/curves/nist.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { Connection, Keypair, LAMPORTS_PER_SOL, Transaction } from '@solana/web3.js';
+import type { HistoryEntry, Organization, Payment, PaymentDraft, RuleTemplate } from '@treasury/core';
+import { describe, expect, it } from 'vitest';
+
+import { env, readKeypair, STATE_DIR, writeKeypair } from '../src/config.ts';
+
+const e = env();
+const API = `http://127.0.0.1:${e.port}/api`;
+const connection = new Connection(e.solanaRpc, 'confirmed');
+
+async function api<T>(path: string, body?: unknown): Promise<T> {
+	const res = await fetch(`${API}${path}`, {
+		method: body === undefined ? 'GET' : 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: body === undefined ? undefined : JSON.stringify(body),
+	});
+	const json = (await res.json()) as T & { error?: string };
+	if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+	return json;
+}
+
+/** What the console does: get a prepared transaction, sign it, hand it back. */
+async function act(signer: Keypair, path: string, body: object, extra: object = {}) {
+	const { id, transaction } = await api<{ id: string; transaction: string }>(path, body);
+	const tx = Transaction.from(Buffer.from(transaction, 'base64'));
+	tx.partialSign(signer);
+	const signed = tx.serialize({ requireAllSignatures: false }).toString('base64');
+	return api<{ signature: string }>('/submit', { id, transaction: signed, ...extra });
+}
+
+const adminPath = resolve(STATE_DIR, 'e2e-admin.json');
+if (!existsSync(adminPath)) writeKeypair(adminPath, Keypair.generate());
+const admin = readKeypair(adminPath);
+const supplier = Keypair.generate();
+const approverPasskey = p256.utils.randomSecretKey();
+
+/** What the phone does: sign a WebAuthn assertion over the payment's challenge. */
+async function passkeyDecision(paymentId: string, memberIndex: number, approve: boolean) {
+	const { challenge } = await api<{ challenge: string }>(`/passkey/challenge?paymentId=${paymentId}&approve=${approve}`);
+	const clientDataJSON = new TextEncoder().encode(
+		JSON.stringify({ type: 'webauthn.get', challenge, origin: 'https://example.test', crossOrigin: false }),
+	);
+	// rpIdHash ‖ flags (user present, user verified) ‖ sign counter
+	const authenticatorData = Uint8Array.from([...sha256(new TextEncoder().encode('example.test')), 0x05, 0, 0, 0, 1]);
+	const signed = Uint8Array.from([...authenticatorData, ...sha256(clientDataJSON)]);
+	const der = p256.sign(signed, approverPasskey, { format: 'der', lowS: false });
+	const b = (x: Uint8Array) => Buffer.from(x).toString('base64url');
+	return api('/passkey/decide', {
+		paymentId,
+		memberIndex,
+		approve,
+		authenticatorData: b(authenticatorData),
+		clientDataJSON: b(clientDataJSON),
+		signature: b(der),
+	});
+}
+
+async function waitFor(paymentId: string, done: (p: Payment) => boolean, minutes = 4): Promise<Payment> {
+	const until = Date.now() + minutes * 60_000;
+	for (;;) {
+		const p = (await api<Payment[]>('/payments')).find((x) => x.id === paymentId);
+		if (p && done(p)) return p;
+		if (Date.now() > until) throw new Error(`Payment stuck: ${JSON.stringify(p)}`);
+		await new Promise((r) => setTimeout(r, 3000));
+	}
+}
+
+const RULES: RuleTemplate[] = [
+	{ template: 'approved-recipients-only', name: 'Only pay approved suppliers', chains: ['solana', 'ethereum', 'bitcoin'] },
+	{ template: 'per-payment-limit', name: 'No single payment over 0.2 SOL', limits: { solana: '0.2', ethereum: '0.05', bitcoin: '0.001' } },
+	{
+		template: 'approval-over-threshold',
+		name: 'Two approvals above 0.01 SOL',
+		thresholds: { solana: '0.01', ethereum: '0.01', bitcoin: '0.0001' },
+		approvals: 2,
+	},
+];
+
+describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
+	let org: Organization;
+
+	it('sets up the organization, rules, recipients and a passkey', async () => {
+		let state = await api<{ organization: Organization | null }>('/state');
+		if (!state.organization) {
+			await act(admin, '/prepare/create-org', {
+				admin: admin.publicKey.toBase58(),
+				name: 'Test Treasury',
+				members: [
+					{ name: 'Alex (finance lead)', role: 'admin' },
+					{ name: 'Sam (controller)', role: 'approver' },
+					{ name: 'Robin (auditor)', role: 'auditor' },
+				],
+			});
+			state = await api('/state');
+		}
+		org = state.organization!;
+		expect(org.members.map((m) => m.role)).toEqual(['admin', 'approver', 'auditor']);
+		expect(org.members[0].key).toBe(admin.publicKey.toBase58());
+
+		await act(admin, '/prepare/rules', { admin: admin.publicKey.toBase58(), rules: RULES });
+		await act(admin, '/prepare/recipients', {
+			admin: admin.publicKey.toBase58(),
+			recipients: [{ chain: 'solana', address: supplier.publicKey.toBase58(), name: 'Acme Supplies' }],
+		});
+
+		// The approver registers a passkey on their phone; the admin accepts it.
+		const spki = Uint8Array.from([...new Uint8Array(26), ...p256.getPublicKey(approverPasskey, false)]);
+		const credentialId = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url');
+		await api('/passkey/register', { memberIndex: 1, credentialId, publicKey: Buffer.from(spki).toString('base64url') });
+		expect((await api<{ credentialId: string }[]>('/passkey/pending')).map((p) => p.credentialId)).toContain(credentialId);
+		await act(admin, '/prepare/accept-passkey', { admin: admin.publicKey.toBase58(), credentialId }, { credentialId });
+
+		org = (await api<{ organization: Organization }>('/state')).organization;
+		expect(org.rules.map((r) => r.name)).toEqual(RULES.map((r) => r.name));
+		expect(org.recipients[0].name).toBe('Acme Supplies');
+		expect(org.members[1].hasPasskey).toBe(true);
+		expect(org.frozen).toBe(false);
+	});
+
+	const pay = async (draft: PaymentDraft) => {
+		const { id, transaction } = await api<{ id: string; transaction: string; paymentId: string }>('/prepare/payment', {
+			member: admin.publicKey.toBase58(),
+			draft,
+		}).then(async (r) => {
+			paymentIds.push(r.paymentId);
+			return r;
+		});
+		const tx = Transaction.from(Buffer.from(transaction, 'base64'));
+		tx.partialSign(admin);
+		await api('/submit', { id, transaction: tx.serialize({ requireAllSignatures: false }).toString('base64') });
+		return paymentIds[paymentIds.length - 1];
+	};
+	const paymentIds: string[] = [];
+
+	it('sends an allowed payment on Solana', async () => {
+		const id = await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.002', memo: 'Allowed' });
+		const p = await waitFor(id, (x) => x.status === 'sent' || x.status === 'failed');
+		expect(p.error).toBeNull();
+		expect(p.status).toBe('sent');
+		expect(await connection.getBalance(supplier.publicKey)).toBe(0.002 * LAMPORTS_PER_SOL);
+	});
+
+	it('holds a large payment until a second member approves with a passkey', async () => {
+		const id = await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.02', memo: 'Held' });
+		let p = await waitFor(id, () => true);
+		expect(p.status).toBe('needs-approval');
+		expect(p.decision.ruleName).toBe('Two approvals above 0.01 SOL');
+		expect(p.approvedBy).toEqual(['Alex (finance lead)']);
+
+		await passkeyDecision(id, 1, true);
+		p = await waitFor(id, (x) => x.status === 'sent' || x.status === 'failed');
+		expect(p.error).toBeNull();
+		expect(p.status).toBe('sent');
+		expect(await connection.getBalance(supplier.publicKey)).toBe(0.022 * LAMPORTS_PER_SOL);
+	});
+
+	it('blocks a payment to an unknown address and names the rule', async () => {
+		const stranger = Keypair.generate().publicKey.toBase58();
+		const check = await api<{ outcome: string; ruleName: string }>('/check', {
+			draft: { chain: 'solana', to: stranger, amount: '0.001', memo: '' },
+		});
+		expect(check).toMatchObject({ outcome: 'block', ruleName: 'Only pay approved suppliers' });
+		const id = await pay({ chain: 'solana', to: stranger, amount: '0.001', memo: 'Blocked' });
+		const p = await waitFor(id, () => true);
+		expect(p.status).toBe('blocked');
+		expect(p.decision.ruleName).toBe('Only pay approved suppliers');
+	});
+
+	it('shows every rule, change and approval in the history', async () => {
+		const history = await api<HistoryEntry[]>('/history');
+		const kinds = new Set(history.map((h) => h.kind));
+		for (const k of ['rules', 'recipients', 'passkey', 'payment', 'decision', 'sent']) expect(kinds).toContain(k);
+		for (const h of history) expect(h.text).not.toMatch(/undefined|null|\[object/);
+	});
+});

@@ -1,0 +1,27 @@
+{
+  "name": "@treasury/server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "The console's backend: pays every fee, asks ika to sign cleared payments, and sends them to each chain. Holds devnet test keys only.",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "test": "vitest run",
+    "test:devnet": "vitest run --config vitest.devnet.config.ts"
+  },
+  "dependencies": {
+    "@ika.xyz/pre-alpha-core": "0.1.0",
+    "@ika.xyz/pre-alpha-solana": "0.1.0",
+    "@solana/web3.js": "^1.98.4",
+    "@treasury/core": "*",
+    "cors": "^2.8.5",
+    "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.13.3",
+    "vitest": "^5.1.2"
+  }
+}

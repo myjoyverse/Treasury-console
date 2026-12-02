@@ -1,0 +1,665 @@
+/**
+ * The client of our prototype rules program: addresses, instructions, and
+ * readers that turn its accounts and events into the product's words.
+ *
+ * Only the pre-alpha implementation of the rules interface uses this file.
+ * The screens never import it.
+ */
+import { BorshCoder, EventParser, type Idl } from '@anchor-lang/core';
+import BN from 'bn.js';
+import { PublicKey, SystemProgram, SYSVAR_INSTRUCTIONS_PUBKEY, TransactionInstruction } from '@solana/web3.js';
+
+import { bitcoinAddress, hash160, parseBitcoinAddress, scriptToAddress } from './chains/bitcoin.ts';
+import { ethereumAddress, parseEthereumAddress } from './chains/ethereum.ts';
+import { parseSolanaAddress, solanaAddress } from './chains/solana.ts';
+import idlJson from './idl/treasury_rules.json' with { type: 'json' };
+import type {
+	ApprovedRecipient,
+	Chain,
+	HistoryEntry,
+	Member,
+	Organization,
+	Outcome,
+	Payment,
+	PaymentStatus,
+	Role,
+	RuleDecision,
+	RuleTemplate,
+	Wallet,
+} from './types.ts';
+import { CHAIN_BY_INDEX, CHAIN_INDEX, fromBaseUnits, SYMBOL, toBaseUnits } from './units.ts';
+
+export const idl = idlJson as Idl;
+export const coder = new BorshCoder(idl);
+
+export const ROLE_CODE: Record<Role, number> = { admin: 0, approver: 1, auditor: 2 };
+export const ROLE_BY_CODE: Role[] = ['admin', 'approver', 'auditor'];
+
+const KIND_AMOUNT_ABOVE = 0;
+const KIND_RECIPIENT_NOT_APPROVED = 1;
+const OUTCOME_CODE: Record<Outcome, number> = { allow: 0, 'needs-approval': 1, block: 2 };
+const OUTCOME_BY_CODE: Outcome[] = ['allow', 'needs-approval', 'block'];
+const STATUS_BY_CODE: PaymentStatus[] = ['needs-approval', 'ready', 'blocked', 'rejected', 'signing'];
+export const NO_RULE = 255;
+export const FROZEN_RULE = 254;
+
+export const WALLET_KIND_SOLANA = 0;
+export const WALLET_KIND_SECP256K1 = 1;
+
+export const SECP256R1_PROGRAM_ID = new PublicKey('Secp256r1SigVerify1111111111111111111111111');
+
+// ── Text ──
+
+export function textToBytes32(text: string): number[] {
+	const bytes = new TextEncoder().encode(text);
+	if (bytes.length > 32) throw new Error(`"${text}" is too long (at most 32 characters)`);
+	const out = new Array<number>(32).fill(0);
+	bytes.forEach((b, i) => (out[i] = b));
+	return out;
+}
+
+export function bytes32ToText(bytes: number[] | Uint8Array): string {
+	const arr = Uint8Array.from(bytes);
+	const end = arr.indexOf(0);
+	return new TextDecoder().decode(end === -1 ? arr : arr.slice(0, end));
+}
+
+// ── Addresses ──
+
+export function orgAddress(programId: PublicKey, orgKey: PublicKey): PublicKey {
+	return PublicKey.findProgramAddressSync([Buffer.from('org'), orgKey.toBuffer()], programId)[0];
+}
+
+export function walletAddress(programId: PublicKey, dwallet: PublicKey): PublicKey {
+	return PublicKey.findProgramAddressSync([Buffer.from('wallet'), dwallet.toBuffer()], programId)[0];
+}
+
+export function paymentAddress(programId: PublicKey, org: PublicKey, index: bigint): PublicKey {
+	const le = Buffer.alloc(8);
+	le.writeBigUInt64LE(index);
+	return PublicKey.findProgramAddressSync([Buffer.from('payment'), org.toBuffer(), le], programId)[0];
+}
+
+export function voucherAddress(programId: PublicKey, payment: PublicKey, index: number): PublicKey {
+	return PublicKey.findProgramAddressSync(
+		[Buffer.from('voucher'), payment.toBuffer(), Buffer.from([index])],
+		programId,
+	)[0];
+}
+
+export function cpiAuthority(programId: PublicKey): [PublicKey, number] {
+	return PublicKey.findProgramAddressSync([Buffer.from('__ika_cpi_authority')], programId);
+}
+
+/** A recipient address as the rules program stores it. */
+export function addressToBytes(chain: Chain, address: string): Uint8Array {
+	switch (chain) {
+		case 'solana':
+			return parseSolanaAddress(address);
+		case 'ethereum':
+			return parseEthereumAddress(address);
+		case 'bitcoin':
+			return parseBitcoinAddress(address);
+	}
+}
+
+export function bytesToAddress(chain: Chain, bytes: Uint8Array): string {
+	switch (chain) {
+		case 'solana':
+			return solanaAddress(bytes);
+		case 'ethereum': {
+			const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+			return `0x${hex}`;
+		}
+		case 'bitcoin':
+			return scriptToAddress(bytes);
+	}
+}
+
+// ── Rules ──
+
+function chainMask(chains: Chain[]): number {
+	return chains.reduce((m, c) => m | (1 << CHAIN_INDEX[c]), 0);
+}
+
+function chainsOf(mask: number): Chain[] {
+	return CHAIN_BY_INDEX.filter((_, i) => mask & (1 << i));
+}
+
+function limitsToBase(limits: Partial<Record<Chain, string>>): BN[] {
+	return CHAIN_BY_INDEX.map((c) => new BN((limits[c] ? toBaseUnits(c, limits[c]!) : 0n).toString()));
+}
+
+function limitsFromBase(mask: number, limits: BN[]): Partial<Record<Chain, string>> {
+	const out: Partial<Record<Chain, string>> = {};
+	chainsOf(mask).forEach((c) => (out[c] = fromBaseUnits(c, BigInt(limits[CHAIN_INDEX[c]].toString()))));
+	return out;
+}
+
+export function ruleToProgram(rule: RuleTemplate) {
+	const base = { name: textToBytes32(rule.name), approvals: 0, limits: [new BN(0), new BN(0), new BN(0)] };
+	switch (rule.template) {
+		case 'approved-recipients-only':
+			return {
+				...base,
+				kind: KIND_RECIPIENT_NOT_APPROVED,
+				chains: chainMask(rule.chains),
+				outcome: OUTCOME_CODE.block,
+			};
+		case 'per-payment-limit':
+			return {
+				...base,
+				kind: KIND_AMOUNT_ABOVE,
+				chains: chainMask(Object.keys(rule.limits) as Chain[]),
+				outcome: OUTCOME_CODE.block,
+				limits: limitsToBase(rule.limits),
+			};
+		case 'approval-over-threshold':
+			return {
+				...base,
+				kind: KIND_AMOUNT_ABOVE,
+				chains: chainMask(Object.keys(rule.thresholds) as Chain[]),
+				outcome: OUTCOME_CODE['needs-approval'],
+				approvals: rule.approvals,
+				limits: limitsToBase(rule.thresholds),
+			};
+	}
+}
+
+// biome-ignore lint: decoded Borsh structs are untyped
+type Decoded = any;
+
+export function ruleFromProgram(r: Decoded): RuleTemplate {
+	const name = bytes32ToText(r.name);
+	if (r.kind === KIND_RECIPIENT_NOT_APPROVED) {
+		return { template: 'approved-recipients-only', name, chains: chainsOf(r.chains) };
+	}
+	if (r.outcome === OUTCOME_CODE['needs-approval']) {
+		return {
+			template: 'approval-over-threshold',
+			name,
+			thresholds: limitsFromBase(r.chains, r.limits),
+			approvals: r.approvals,
+		};
+	}
+	return { template: 'per-payment-limit', name, limits: limitsFromBase(r.chains, r.limits) };
+}
+
+export function recipientToProgram(r: ApprovedRecipient) {
+	const bytes = addressToBytes(r.chain, r.address);
+	const address = new Array<number>(34).fill(0);
+	bytes.forEach((b, i) => (address[i] = b));
+	return { chain: CHAIN_INDEX[r.chain], len: bytes.length, address, name: textToBytes32(r.name) };
+}
+
+function recipientFromProgram(r: Decoded): ApprovedRecipient {
+	const chain = CHAIN_BY_INDEX[r.chain];
+	return {
+		chain,
+		address: bytesToAddress(chain, Uint8Array.from(r.address.slice(0, r.len))),
+		name: bytes32ToText(r.name),
+	};
+}
+
+/**
+ * What the rules program will decide for a payment, computed the same way
+ * (first matching rule decides). A preview only: the program decides.
+ */
+export function previewDecision(org: Organization, chain: Chain, to: string, amount: bigint): RuleDecision {
+	if (org.frozen) {
+		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0 };
+	}
+	const toBytes = addressToBytes(chain, to);
+	const sameBytes = (r: ApprovedRecipient) => {
+		const b = addressToBytes(r.chain, r.address);
+		return b.length === toBytes.length && b.every((x, i) => x === toBytes[i]);
+	};
+	for (const [i, rule] of org.rules.entries()) {
+		const p = ruleToProgram(rule);
+		if (!(p.chains & (1 << CHAIN_INDEX[chain]))) continue;
+		const matched =
+			p.kind === KIND_RECIPIENT_NOT_APPROVED
+				? !org.recipients.some((r) => r.chain === chain && sameBytes(r))
+				: amount > BigInt(p.limits[CHAIN_INDEX[chain]].toString());
+		if (matched) {
+			const outcome = OUTCOME_BY_CODE[p.outcome];
+			return {
+				outcome,
+				ruleName: rule.name,
+				ruleIndex: i,
+				approvalsNeeded: outcome === 'needs-approval' ? p.approvals : 0,
+			};
+		}
+	}
+	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0 };
+}
+
+// ── Accounts ──
+
+export function decodeOrg(data: Buffer): Decoded {
+	return coder.accounts.decode('Org', data);
+}
+export function decodeWallet(data: Buffer): Decoded {
+	return coder.accounts.decode('OrgWallet', data);
+}
+export function decodePayment(data: Buffer): Decoded {
+	return coder.accounts.decode('Payment', data);
+}
+
+export function walletFromProgram(address: PublicKey, w: Decoded): Wallet {
+	const pk = Uint8Array.from(w.public_key);
+	if (w.kind === WALLET_KIND_SOLANA) {
+		return { id: address.toBase58(), chains: ['solana'], addresses: { solana: solanaAddress(pk.slice(0, 32)) } };
+	}
+	return {
+		id: address.toBase58(),
+		chains: ['ethereum', 'bitcoin'],
+		addresses: { ethereum: ethereumAddress(pk), bitcoin: bitcoinAddress(pk) },
+	};
+}
+
+export function orgFromProgram(
+	address: PublicKey,
+	o: Decoded,
+	wallets: Wallet[],
+	programId: PublicKey,
+	upgradeAuthority: string | null,
+): Organization {
+	const members: Member[] = o.members.slice(0, o.member_count).map((m: Decoded, index: number) => ({
+		index,
+		name: bytes32ToText(m.name),
+		role: ROLE_BY_CODE[m.role],
+		key: m.key.toBase58(),
+		hasPasskey: m.has_passkey,
+	}));
+	return {
+		id: address.toBase58(),
+		name: bytes32ToText(o.name),
+		frozen: o.frozen,
+		members,
+		rules: o.rules.slice(0, o.rule_count).map(ruleFromProgram),
+		recipients: o.recipients.slice(0, o.recipient_count).map(recipientFromProgram),
+		wallets,
+		programAddress: programId.toBase58(),
+		programUpgradeAuthority: upgradeAuthority,
+	};
+}
+
+function decisionFrom(p: Decoded): RuleDecision {
+	const ruleIndex = p.rule_index >= FROZEN_RULE ? null : p.rule_index;
+	const outcome: Outcome =
+		p.status === 2 ? 'block' : p.approvals_needed > 0 ? 'needs-approval' : 'allow';
+	return { outcome, ruleName: bytes32ToText(p.rule_name), ruleIndex, approvalsNeeded: p.approvals_needed };
+}
+
+function bitsToNames(bits: number, members: Member[]): string[] {
+	return members.filter((m) => bits & (1 << m.index)).map((m) => m.name);
+}
+
+export function paymentFromProgram(address: PublicKey, p: Decoded, org: Organization): Payment {
+	const chain = CHAIN_BY_INDEX[p.chain];
+	const to = bytesToAddress(chain, Uint8Array.from(p.recipient.slice(0, p.recipient_len)));
+	const listed = org.recipients.find((r) => r.chain === chain && r.address.toLowerCase() === to.toLowerCase());
+	return {
+		id: address.toBase58(),
+		number: Number(p.index.toString()) + 1,
+		chain,
+		to,
+		toName: listed?.name ?? null,
+		amount: fromBaseUnits(chain, BigInt(p.amount.toString())),
+		memo: bytes32ToText(p.memo),
+		status: STATUS_BY_CODE[p.status],
+		decision: decisionFrom(p),
+		requestedBy: org.members[p.proposer]?.name ?? `Member ${p.proposer + 1}`,
+		approvedBy: bitsToNames(p.approvals, org.members),
+		rejectedBy: bitsToNames(p.rejections, org.members),
+		createdAt: Number(p.created_at.toString()) * 1000,
+		txid: null,
+		explorerUrl: null,
+		error: null,
+	};
+}
+
+// ── Instructions ──
+
+function instruction(
+	programId: PublicKey,
+	name: string,
+	args: Record<string, unknown>,
+	keys: { pubkey: PublicKey; isSigner: boolean; isWritable: boolean }[],
+): TransactionInstruction {
+	return new TransactionInstruction({ programId, keys, data: coder.instruction.encode(name, args) });
+}
+
+const w = (pubkey: PublicKey, isSigner = false) => ({ pubkey, isSigner, isWritable: true });
+const r = (pubkey: PublicKey, isSigner = false) => ({ pubkey, isSigner, isWritable: false });
+
+export interface MemberInitArgs {
+	key: PublicKey;
+	role: Role;
+	name: string;
+}
+
+function memberInit(m: MemberInitArgs) {
+	return { key: m.key, role: ROLE_CODE[m.role], name: textToBytes32(m.name) };
+}
+
+export const ix = {
+	createOrg(
+		programId: PublicKey,
+		a: { orgKey: PublicKey; name: string; signerRequestKey: Uint8Array; members: MemberInitArgs[]; creator: PublicKey; payer: PublicKey },
+	) {
+		const org = orgAddress(programId, a.orgKey);
+		return instruction(
+			programId,
+			'create_org',
+			{
+				org_key: a.orgKey,
+				name: textToBytes32(a.name),
+				signer_request_key: Array.from(a.signerRequestKey),
+				members: a.members.map(memberInit),
+			},
+			[w(org), r(a.creator, true), w(a.payer, true), r(SystemProgram.programId)],
+		);
+	},
+	addMember(programId: PublicKey, org: PublicKey, admin: PublicKey, member: MemberInitArgs) {
+		return instruction(programId, 'add_member', { member: memberInit(member) }, [w(org), r(admin, true)]);
+	},
+	setMemberPasskey(programId: PublicKey, org: PublicKey, admin: PublicKey, memberIndex: number, passkey: Uint8Array) {
+		return instruction(
+			programId,
+			'set_member_passkey',
+			{ member_index: memberIndex, passkey: Array.from(passkey) },
+			[w(org), r(admin, true)],
+		);
+	},
+	setRules(programId: PublicKey, org: PublicKey, admin: PublicKey, rules: RuleTemplate[]) {
+		return instruction(programId, 'set_rules', { new_rules: rules.map(ruleToProgram) }, [w(org), r(admin, true)]);
+	},
+	setRecipients(programId: PublicKey, org: PublicKey, admin: PublicKey, recipients: ApprovedRecipient[]) {
+		return instruction(
+			programId,
+			'set_recipients',
+			{ recipients: recipients.map(recipientToProgram) },
+			[w(org), r(admin, true)],
+		);
+	},
+	freeze(programId: PublicKey, org: PublicKey, member: PublicKey) {
+		return instruction(programId, 'freeze', {}, [w(org), r(member, true)]);
+	},
+	unfreeze(programId: PublicKey, org: PublicKey, admin: PublicKey) {
+		return instruction(programId, 'unfreeze', {}, [w(org), r(admin, true)]);
+	},
+	registerWallet(
+		programId: PublicKey,
+		a: { org: PublicKey; dwallet: PublicKey; dwalletOwner: PublicKey; admin: PublicKey; payer: PublicKey },
+	) {
+		return instruction(programId, 'register_wallet', {}, [
+			r(a.org),
+			w(walletAddress(programId, a.dwallet)),
+			r(a.dwallet),
+			r(a.dwalletOwner, true),
+			r(a.admin, true),
+			w(a.payer, true),
+			r(SystemProgram.programId),
+		]);
+	},
+	proposePayment(
+		programId: PublicKey,
+		a: {
+			org: PublicKey;
+			paymentIndex: bigint;
+			wallet: PublicKey;
+			proposer: PublicKey;
+			payer: PublicKey;
+			chain: Chain;
+			recipient: Uint8Array;
+			amount: bigint;
+			memo: string;
+			eth?: { chainId: number; maxPriorityFeePerGas: bigint; maxFeePerGas: bigint; gasLimit: bigint };
+			btcFee?: bigint;
+		},
+	) {
+		const payment = paymentAddress(programId, a.org, a.paymentIndex);
+		return {
+			payment,
+			instruction: instruction(
+				programId,
+				'propose_payment',
+				{
+					args: {
+						chain: CHAIN_INDEX[a.chain],
+						recipient: Buffer.from(a.recipient),
+						amount: new BN(a.amount.toString()),
+						memo: textToBytes32(a.memo),
+						eth_chain_id: new BN(a.eth?.chainId ?? 0),
+						eth_max_priority_fee_per_gas: new BN((a.eth?.maxPriorityFeePerGas ?? 0n).toString()),
+						eth_max_fee_per_gas: new BN((a.eth?.maxFeePerGas ?? 0n).toString()),
+						eth_gas_limit: new BN((a.eth?.gasLimit ?? 0n).toString()),
+						btc_fee: new BN((a.btcFee ?? 0n).toString()),
+					},
+				},
+				[w(a.org), r(a.wallet), w(payment), r(a.proposer, true), w(a.payer, true), r(SystemProgram.programId)],
+			),
+		};
+	},
+	decideWithKey(programId: PublicKey, org: PublicKey, payment: PublicKey, member: PublicKey, approve: boolean) {
+		return instruction(programId, 'decide_with_key', { approve }, [r(org), w(payment), r(member, true)]);
+	},
+	decideWithPasskey(
+		programId: PublicKey,
+		org: PublicKey,
+		payment: PublicKey,
+		memberIndex: number,
+		approve: boolean,
+		clientDataJson: Uint8Array,
+	) {
+		return instruction(
+			programId,
+			'decide_with_passkey',
+			{ member_index: memberIndex, approve, client_data_json: Buffer.from(clientDataJson) },
+			[r(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
+		);
+	},
+	executePayment(
+		programId: PublicKey,
+		a: {
+			org: PublicKey;
+			wallet: PublicKey;
+			payment: PublicKey;
+			dwallet: PublicKey;
+			coordinator: PublicKey;
+			ikaProgram: PublicKey;
+			payer: PublicKey;
+			solanaBlockhash?: Uint8Array;
+			btcInputs?: { txid: Uint8Array; vout: number; value: bigint }[];
+		},
+	) {
+		const [authority, bump] = cpiAuthority(programId);
+		const voucherCount = a.btcInputs?.length || 1;
+		const vouchers = Array.from({ length: voucherCount }, (_, i) => voucherAddress(programId, a.payment, i));
+		return {
+			vouchers,
+			instruction: instruction(
+				programId,
+				'execute_payment',
+				{
+					args: {
+						cpi_authority_bump: bump,
+						solana_blockhash: Array.from(a.solanaBlockhash ?? new Uint8Array(32)),
+						btc_inputs: (a.btcInputs ?? []).map((i) => ({
+							txid: Array.from(i.txid),
+							vout: i.vout,
+							value: new BN(i.value.toString()),
+						})),
+					},
+				},
+				[
+					r(a.org),
+					w(a.wallet),
+					w(a.payment),
+					r(a.dwallet),
+					r(a.coordinator),
+					r(programId),
+					r(authority),
+					r(a.ikaProgram),
+					w(a.payer, true),
+					r(SystemProgram.programId),
+					...vouchers.map((v) => w(v)),
+				],
+			),
+		};
+	},
+};
+
+/** The challenge a member's passkey signs to approve or reject a payment. */
+export async function decisionChallenge(payment: PublicKey, approve: boolean): Promise<Uint8Array> {
+	const parts = [
+		new TextEncoder().encode('treasury-console:v1:'),
+		new TextEncoder().encode(approve ? 'approve:' : 'reject:'),
+		payment.toBytes(),
+	];
+	const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let o = 0;
+	for (const p of parts) {
+		all.set(p, o);
+		o += p.length;
+	}
+	return new Uint8Array(await crypto.subtle.digest('SHA-256', all));
+}
+
+/** The secp256r1 precompile instruction that checks one passkey assertion. */
+export function secp256r1Instruction(
+	publicKey: Uint8Array,
+	signature: Uint8Array,
+	authenticatorData: Uint8Array,
+	clientDataHash: Uint8Array,
+): TransactionInstruction {
+	const message = Uint8Array.from([...authenticatorData, ...clientDataHash]);
+	const publicKeyOffset = 16;
+	const signatureOffset = publicKeyOffset + 33;
+	const messageOffset = signatureOffset + 64;
+	const header = new DataView(new ArrayBuffer(16));
+	header.setUint8(0, 1);
+	header.setUint8(1, 0);
+	[signatureOffset, 0xffff, publicKeyOffset, 0xffff, messageOffset, message.length, 0xffff].forEach((v, i) =>
+		header.setUint16(2 + i * 2, v, true),
+	);
+	return new TransactionInstruction({
+		programId: SECP256R1_PROGRAM_ID,
+		keys: [],
+		data: Buffer.from([...new Uint8Array(header.buffer), ...publicKey, ...signature, ...message]),
+	});
+}
+
+// ── History ──
+
+export function parseEvents(logs: string[]): { name: string; data: Decoded }[] {
+	const parser = new EventParser(new PublicKey(idl.address), coder);
+	return [...parser.parseLogs(logs)];
+}
+
+/**
+ * Turn the program's events into sentences. The parser is told the program
+ * id at run time, since each copy of the console deploys its own program.
+ */
+export function parseEventsFor(programId: PublicKey, logs: string[]): { name: string; data: Decoded }[] {
+	const parser = new EventParser(programId, coder);
+	return [...parser.parseLogs(logs)];
+}
+
+export function eventToHistory(
+	event: { name: string; data: Decoded },
+	members: Member[],
+	at: number,
+	signature: string,
+): HistoryEntry | null {
+	const d = event.data;
+	const who = (i: number) => members[i]?.name ?? `Member ${i + 1}`;
+	const base = { at, signature, paymentId: null as string | null };
+	switch (event.name) {
+		case 'OrgCreated':
+			return { ...base, kind: 'organization', text: `Organization created with ${d.member_count} members`, by: null };
+		case 'MemberAdded':
+			return {
+				...base,
+				kind: 'member',
+				text: `${bytes32ToText(d.name)} added as ${ROLE_BY_CODE[d.role]}`,
+				by: who(d.by_member),
+			};
+		case 'MemberPasskeySet':
+			return { ...base, kind: 'passkey', text: `Passkey added for ${who(d.member_index)}`, by: who(d.by_member) };
+		case 'RulesChanged': {
+			const names = d.rules.map((r: Decoded) => `"${bytes32ToText(r.name)}"`).join(', ');
+			return {
+				...base,
+				kind: 'rules',
+				text: d.rule_count === 0 ? 'All rules removed' : `Rules set: ${names}`,
+				by: who(d.by_member),
+			};
+		}
+		case 'RecipientsChanged': {
+			const names = d.recipients.map((r: Decoded) => bytes32ToText(r.name)).join(', ');
+			return {
+				...base,
+				kind: 'recipients',
+				text: `Approved recipients set: ${names || 'none'}`,
+				by: who(d.by_member),
+			};
+		}
+		case 'FreezeChanged':
+			return {
+				...base,
+				kind: 'freeze',
+				text: d.frozen ? 'Payments frozen' : 'Payments unfrozen',
+				by: who(d.by_member),
+			};
+		case 'WalletRegistered':
+			return {
+				...base,
+				kind: 'wallet',
+				text: d.kind === WALLET_KIND_SOLANA ? 'Solana wallet added' : 'Ethereum and Bitcoin wallet added',
+				by: who(d.by_member),
+			};
+		case 'PaymentProposed': {
+			const chain = CHAIN_BY_INDEX[d.chain];
+			const amount = `${fromBaseUnits(chain, BigInt(d.amount.toString()))} ${SYMBOL[chain]}`;
+			const rule = bytes32ToText(d.rule_name);
+			const outcome =
+				d.status === 2
+					? `blocked by "${rule}"`
+					: d.status === 0
+						? `held for approval by "${rule}"`
+						: d.rule_index === NO_RULE
+							? 'allowed'
+							: `allowed by "${rule}"`;
+			return {
+				...base,
+				paymentId: d.payment.toBase58(),
+				kind: 'payment',
+				text: `Payment #${Number(d.index.toString()) + 1} of ${amount} requested, ${outcome}`,
+				by: who(d.by_member),
+			};
+		}
+		case 'PaymentDecided':
+			return {
+				...base,
+				paymentId: d.payment.toBase58(),
+				kind: 'decision',
+				text: `${d.approve ? 'Approved' : 'Rejected'}${d.via_passkey ? ' with a passkey' : ''} (${d.approvals} of ${d.approvals_needed} approvals)`,
+				by: who(d.by_member),
+			};
+		case 'PaymentSigning':
+			return {
+				...base,
+				paymentId: d.payment.toBase58(),
+				kind: 'signing',
+				text: 'Payment cleared by the rules and sent for signing',
+				by: null,
+			};
+		default:
+			return null;
+	}
+}
+
+export { hash160 };
