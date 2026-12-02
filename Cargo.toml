@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["programs/treasury-rules"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,150 @@
+/**
+ * The words the console and the rules module share. These types describe
+ * the product, not the rules program: a later policy engine fills the same
+ * shapes.
+ */
+
+export type Chain = 'solana' | 'ethereum' | 'bitcoin';
+export const CHAINS: Chain[] = ['solana', 'ethereum', 'bitcoin'];
+
+export type Role = 'admin' | 'approver' | 'auditor';
+
+export interface Member {
+	index: number;
+	name: string;
+	role: Role;
+	/** The key the member signs with in the console, if any. */
+	key: string;
+	hasPasskey: boolean;
+}
+
+export interface Wallet {
+	/** The record that ties the wallet to the organization. */
+	id: string;
+	/** Which chains this wallet pays on. */
+	chains: Chain[];
+	/** The address on each chain. */
+	addresses: Partial<Record<Chain, string>>;
+}
+
+export interface ApprovedRecipient {
+	chain: Chain;
+	address: string;
+	name: string;
+}
+
+/**
+ * A rule as a finance lead sets it up. Amounts are decimal strings in each
+ * coin's own unit, such as "0.5" for half an ETH.
+ */
+export type RuleTemplate =
+	| {
+			template: 'approved-recipients-only';
+			name: string;
+			chains: Chain[];
+	  }
+	| {
+			template: 'per-payment-limit';
+			name: string;
+			limits: Partial<Record<Chain, string>>;
+	  }
+	| {
+			template: 'approval-over-threshold';
+			name: string;
+			thresholds: Partial<Record<Chain, string>>;
+			approvals: number;
+	  };
+
+export type Outcome = 'allow' | 'needs-approval' | 'block';
+
+export interface RuleDecision {
+	outcome: Outcome;
+	/** The name of the rule that decided, in the finance lead's words. */
+	ruleName: string;
+	/** Which rule decided, counted from 0; null when no rule matched. */
+	ruleIndex: number | null;
+	approvalsNeeded: number;
+}
+
+export interface PaymentDraft {
+	chain: Chain;
+	/** The address to pay, as the chain writes it. */
+	to: string;
+	/** In the coin's own unit, such as "0.25". */
+	amount: string;
+	memo: string;
+}
+
+export type PaymentStatus =
+	| 'needs-approval'
+	| 'ready'
+	| 'blocked'
+	| 'rejected'
+	| 'signing'
+	| 'sent'
+	| 'failed';
+
+export interface Payment {
+	id: string;
+	number: number;
+	chain: Chain;
+	to: string;
+	/** The approved recipient's name, when the address is on the list. */
+	toName: string | null;
+	amount: string;
+	memo: string;
+	status: PaymentStatus;
+	decision: RuleDecision;
+	requestedBy: string;
+	approvedBy: string[];
+	rejectedBy: string[];
+	createdAt: number;
+	/** The chain's transaction id once sent. */
+	txid: string | null;
+	explorerUrl: string | null;
+	error: string | null;
+}
+
+export interface Organization {
+	id: string;
+	name: string;
+	frozen: boolean;
+	members: Member[];
+	rules: RuleTemplate[];
+	recipients: ApprovedRecipient[];
+	wallets: Wallet[];
+	/** Who can change the rules program itself, shown on the trust page. */
+	programAddress: string;
+	programUpgradeAuthority: string | null;
+}
+
+export interface Balance {
+	chain: Chain;
+	address: string;
+	amount: string | null;
+	error: string | null;
+}
+
+export type HistoryKind =
+	| 'organization'
+	| 'member'
+	| 'passkey'
+	| 'rules'
+	| 'recipients'
+	| 'freeze'
+	| 'wallet'
+	| 'payment'
+	| 'decision'
+	| 'signing'
+	| 'sent';
+
+export interface HistoryEntry {
+	kind: HistoryKind;
+	/** One sentence a finance lead can read. */
+	text: string;
+	by: string | null;
+	at: number;
+	/** The Solana transaction that recorded it. */
+	signature: string;
+	paymentId: string | null;
+}

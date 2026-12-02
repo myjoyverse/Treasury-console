@@ -1,0 +1,16 @@
+[toolchain]
+anchor_version = "1.2.2"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.devnet]
+treasury_rules = "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx"
+
+[provider]
+cluster = "devnet"
+wallet = "keys/fee-payer.json"
+
+[scripts]
+test = "true"

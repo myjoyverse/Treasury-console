@@ -1,0 +1,1838 @@
+{
+  "address": "4vkf7iHx4bBEy7GgFpZ3aZca8jE3tegpTFJ7fMTqyg4N",
+  "metadata": {
+    "name": "treasury_rules",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Prototype rules program for the treasury console (devnet pre-alpha only, not audited, not secure)"
+  },
+  "instructions": [
+    {
+      "name": "add_member",
+      "docs": [
+        "Add a member. Admins only."
+      ],
+      "discriminator": [
+        13,
+        116,
+        123,
+        130,
+        126,
+        198,
+        57,
+        34
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "member",
+          "type": {
+            "defined": {
+              "name": "MemberInit"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "create_org",
+      "docs": [
+        "Create an organization with its first members. The creator must be one",
+        "of the admins in the list."
+      ],
+      "discriminator": [
+        48,
+        115,
+        187,
+        249,
+        36,
+        3,
+        186,
+        175
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  111,
+                  114,
+                  103
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "org_key"
+              }
+            ]
+          }
+        },
+        {
+          "name": "creator",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "org_key",
+          "type": "pubkey"
+        },
+        {
+          "name": "name",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "signer_request_key",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "members",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "MemberInit"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "decide_with_key",
+      "docs": [
+        "Approve or reject a payment, as a member signing with their key."
+      ],
+      "discriminator": [
+        14,
+        156,
+        248,
+        130,
+        51,
+        149,
+        124,
+        241
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "relations": [
+            "payment"
+          ]
+        },
+        {
+          "name": "payment",
+          "writable": true
+        },
+        {
+          "name": "member",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "approve",
+          "type": "bool"
+        }
+      ]
+    },
+    {
+      "name": "decide_with_passkey",
+      "docs": [
+        "Approve or reject a payment with a passkey. The instruction before",
+        "this one must be the secp256r1 precompile's check of the member's",
+        "passkey assertion over this payment's challenge."
+      ],
+      "discriminator": [
+        134,
+        254,
+        4,
+        24,
+        114,
+        75,
+        148,
+        224
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "relations": [
+            "payment"
+          ]
+        },
+        {
+          "name": "payment",
+          "writable": true
+        },
+        {
+          "name": "instructions",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "member_index",
+          "type": "u8"
+        },
+        {
+          "name": "approve",
+          "type": "bool"
+        },
+        {
+          "name": "client_data_json",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "execute_payment",
+      "docs": [
+        "Issue the ika signature vouchers for a ready payment. Anyone can send",
+        "this: every value that matters was fixed when the payment was",
+        "checked. The caller supplies only what goes stale: a recent Solana",
+        "blockhash, or the Bitcoin outputs to spend."
+      ],
+      "discriminator": [
+        86,
+        4,
+        7,
+        7,
+        120,
+        139,
+        232,
+        139
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "relations": [
+            "wallet",
+            "payment"
+          ]
+        },
+        {
+          "name": "wallet",
+          "writable": true,
+          "relations": [
+            "payment"
+          ]
+        },
+        {
+          "name": "payment",
+          "writable": true
+        },
+        {
+          "name": "dwallet",
+          "docs": [
+            "this program's CPI authority owns every organization's dWallets."
+          ]
+        },
+        {
+          "name": "coordinator"
+        },
+        {
+          "name": "program",
+          "address": "4vkf7iHx4bBEy7GgFpZ3aZca8jE3tegpTFJ7fMTqyg4N"
+        },
+        {
+          "name": "cpi_authority"
+        },
+        {
+          "name": "dwallet_program"
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "ExecuteArgs"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "freeze",
+      "docs": [
+        "Stop every payment. Any admin or approver can freeze."
+      ],
+      "discriminator": [
+        255,
+        91,
+        207,
+        84,
+        251,
+        194,
+        254,
+        63
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "propose_payment",
+      "docs": [
+        "Ask to pay. The rules decide at once: the payment is ready, needs",
+        "approval, or is blocked. A blocked payment is kept, with the rule",
+        "that blocked it, so the history shows it."
+      ],
+      "discriminator": [
+        102,
+        219,
+        97,
+        51,
+        201,
+        219,
+        247,
+        27
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true,
+          "relations": [
+            "wallet"
+          ]
+        },
+        {
+          "name": "wallet"
+        },
+        {
+          "name": "payment",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  97,
+                  121,
+                  109,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "org"
+              },
+              {
+                "kind": "account",
+                "path": "org.payment_count",
+                "account": "Org"
+              }
+            ]
+          }
+        },
+        {
+          "name": "proposer",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "ProposeArgs"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "register_wallet",
+      "docs": [
+        "Put a dWallet under the organization. Signed by the dWallet's current",
+        "owner, before the dWallet is handed to this program, and by an admin."
+      ],
+      "discriminator": [
+        181,
+        141,
+        102,
+        82,
+        135,
+        213,
+        141,
+        8
+      ],
+      "accounts": [
+        {
+          "name": "org"
+        },
+        {
+          "name": "wallet",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  119,
+                  97,
+                  108,
+                  108,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "dwallet"
+              }
+            ]
+          }
+        },
+        {
+          "name": "dwallet",
+          "docs": [
+            "in the handler."
+          ]
+        },
+        {
+          "name": "dwallet_owner",
+          "docs": [
+            "The dWallet's current owner."
+          ],
+          "signer": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "set_member_passkey",
+      "docs": [
+        "Set the passkey a member approves with: a P-256 public key, 33 bytes",
+        "compressed. Admins only."
+      ],
+      "discriminator": [
+        205,
+        223,
+        37,
+        203,
+        143,
+        110,
+        133,
+        167
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "member_index",
+          "type": "u8"
+        },
+        {
+          "name": "passkey",
+          "type": {
+            "array": [
+              "u8",
+              33
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "set_recipients",
+      "docs": [
+        "Replace the list of approved recipients. Admins only."
+      ],
+      "discriminator": [
+        232,
+        87,
+        98,
+        47,
+        60,
+        65,
+        199,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "recipients",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "Recipient"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "set_rules",
+      "docs": [
+        "Replace the rule list. Rules are checked in order, and the first rule",
+        "that matches decides. Admins only."
+      ],
+      "discriminator": [
+        66,
+        148,
+        196,
+        43,
+        232,
+        210,
+        174,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "new_rules",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "Rule"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "unfreeze",
+      "docs": [
+        "Allow payments again. Admins only."
+      ],
+      "discriminator": [
+        133,
+        160,
+        68,
+        253,
+        80,
+        232,
+        218,
+        247
+      ],
+      "accounts": [
+        {
+          "name": "org",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "signer": true
+        }
+      ],
+      "args": []
+    }
+  ],
+  "accounts": [
+    {
+      "name": "Org",
+      "discriminator": [
+        33,
+        88,
+        128,
+        218,
+        37,
+        86,
+        39,
+        107
+      ]
+    },
+    {
+      "name": "OrgWallet",
+      "discriminator": [
+        229,
+        5,
+        126,
+        129,
+        32,
+        184,
+        153,
+        122
+      ]
+    },
+    {
+      "name": "Payment",
+      "discriminator": [
+        227,
+        231,
+        51,
+        26,
+        244,
+        88,
+        4,
+        148
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "FreezeChanged",
+      "discriminator": [
+        244,
+        217,
+        48,
+        229,
+        16,
+        141,
+        88,
+        133
+      ]
+    },
+    {
+      "name": "MemberAdded",
+      "discriminator": [
+        198,
+        220,
+        228,
+        196,
+        92,
+        235,
+        240,
+        79
+      ]
+    },
+    {
+      "name": "MemberPasskeySet",
+      "discriminator": [
+        5,
+        196,
+        69,
+        19,
+        60,
+        227,
+        162,
+        165
+      ]
+    },
+    {
+      "name": "OrgCreated",
+      "discriminator": [
+        147,
+        145,
+        192,
+        255,
+        185,
+        216,
+        83,
+        7
+      ]
+    },
+    {
+      "name": "PaymentDecided",
+      "discriminator": [
+        116,
+        205,
+        76,
+        249,
+        254,
+        14,
+        118,
+        229
+      ]
+    },
+    {
+      "name": "PaymentProposed",
+      "discriminator": [
+        13,
+        197,
+        21,
+        96,
+        186,
+        23,
+        185,
+        125
+      ]
+    },
+    {
+      "name": "PaymentSigning",
+      "discriminator": [
+        133,
+        47,
+        187,
+        22,
+        163,
+        39,
+        67,
+        241
+      ]
+    },
+    {
+      "name": "RecipientsChanged",
+      "discriminator": [
+        215,
+        155,
+        152,
+        43,
+        202,
+        57,
+        245,
+        7
+      ]
+    },
+    {
+      "name": "RulesChanged",
+      "discriminator": [
+        246,
+        127,
+        52,
+        2,
+        91,
+        27,
+        175,
+        157
+      ]
+    },
+    {
+      "name": "WalletRegistered",
+      "discriminator": [
+        172,
+        237,
+        84,
+        96,
+        15,
+        211,
+        154,
+        184
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "TooManyMembers",
+      "msg": "Too many members (at most 8)"
+    },
+    {
+      "code": 6001,
+      "name": "CreatorNotAdmin",
+      "msg": "The creator must be an admin in the member list"
+    },
+    {
+      "code": 6002,
+      "name": "UnknownMember",
+      "msg": "Unknown member"
+    },
+    {
+      "code": 6003,
+      "name": "NotAllowedForRole",
+      "msg": "This member's role does not allow this"
+    },
+    {
+      "code": 6004,
+      "name": "InvalidRole",
+      "msg": "Invalid role"
+    },
+    {
+      "code": 6005,
+      "name": "DuplicateMember",
+      "msg": "Member already exists"
+    },
+    {
+      "code": 6006,
+      "name": "InvalidPasskey",
+      "msg": "Invalid passkey"
+    },
+    {
+      "code": 6007,
+      "name": "TooManyRules",
+      "msg": "Too many rules (at most 8)"
+    },
+    {
+      "code": 6008,
+      "name": "InvalidRule",
+      "msg": "Invalid rule"
+    },
+    {
+      "code": 6009,
+      "name": "TooManyRecipients",
+      "msg": "Too many approved recipients (at most 16)"
+    },
+    {
+      "code": 6010,
+      "name": "InvalidRecipient",
+      "msg": "Invalid recipient address"
+    },
+    {
+      "code": 6011,
+      "name": "InvalidDWallet",
+      "msg": "Not a valid ika dWallet account"
+    },
+    {
+      "code": 6012,
+      "name": "NotDWalletOwner",
+      "msg": "The signer is not the dWallet's current owner"
+    },
+    {
+      "code": 6013,
+      "name": "UnsupportedCurve",
+      "msg": "Unsupported dWallet curve"
+    },
+    {
+      "code": 6014,
+      "name": "WrongChain",
+      "msg": "The wallet does not support this chain"
+    },
+    {
+      "code": 6015,
+      "name": "InvalidAmount",
+      "msg": "Invalid amount"
+    },
+    {
+      "code": 6016,
+      "name": "FeeTooHigh",
+      "msg": "The network fee is above the cap"
+    },
+    {
+      "code": 6017,
+      "name": "WrongOrg",
+      "msg": "Account belongs to another organization"
+    },
+    {
+      "code": 6018,
+      "name": "WrongWallet",
+      "msg": "Account belongs to another wallet"
+    },
+    {
+      "code": 6019,
+      "name": "Frozen",
+      "msg": "Payments are frozen"
+    },
+    {
+      "code": 6020,
+      "name": "NotAwaitingApproval",
+      "msg": "The payment is not waiting for approval"
+    },
+    {
+      "code": 6021,
+      "name": "AlreadyDecided",
+      "msg": "This member already decided"
+    },
+    {
+      "code": 6022,
+      "name": "NotReady",
+      "msg": "The payment is not ready to sign"
+    },
+    {
+      "code": 6023,
+      "name": "InvalidInputs",
+      "msg": "Invalid Bitcoin inputs"
+    },
+    {
+      "code": 6024,
+      "name": "InsufficientFunds",
+      "msg": "The inputs do not cover the amount and the fee"
+    },
+    {
+      "code": 6025,
+      "name": "VoucherMismatch",
+      "msg": "Voucher account mismatch"
+    },
+    {
+      "code": 6026,
+      "name": "MissingPasskeySignature",
+      "msg": "No passkey signature check before this instruction"
+    },
+    {
+      "code": 6027,
+      "name": "PasskeyMismatch",
+      "msg": "The passkey is not this member's"
+    },
+    {
+      "code": 6028,
+      "name": "ChallengeMismatch",
+      "msg": "The passkey signed a different request"
+    },
+    {
+      "code": 6029,
+      "name": "Overflow",
+      "msg": "Arithmetic overflow"
+    }
+  ],
+  "types": [
+    {
+      "name": "BtcInputArg",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "txid",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "vout",
+            "type": "u32"
+          },
+          {
+            "name": "value",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ExecuteArgs",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "cpi_authority_bump",
+            "type": "u8"
+          },
+          {
+            "name": "solana_blockhash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "btc_inputs",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "BtcInputArg"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "FreezeChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "frozen",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Member",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "key",
+            "type": "pubkey"
+          },
+          {
+            "name": "passkey",
+            "type": {
+              "array": [
+                "u8",
+                33
+              ]
+            }
+          },
+          {
+            "name": "has_passkey",
+            "type": "bool"
+          },
+          {
+            "name": "role",
+            "type": "u8"
+          },
+          {
+            "name": "name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "MemberAdded",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "member_index",
+            "type": "u8"
+          },
+          {
+            "name": "key",
+            "type": "pubkey"
+          },
+          {
+            "name": "role",
+            "type": "u8"
+          },
+          {
+            "name": "name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "MemberInit",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "key",
+            "type": "pubkey"
+          },
+          {
+            "name": "role",
+            "type": "u8"
+          },
+          {
+            "name": "name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "MemberPasskeySet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "member_index",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Org",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org_key",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "signer_request_key",
+            "docs": [
+              "The ika request key every voucher names: the key that may ask the",
+              "network to sign. The console's backend holds it."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "frozen",
+            "type": "bool"
+          },
+          {
+            "name": "default_outcome",
+            "docs": [
+              "What happens when no rule matches."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "payment_count",
+            "type": "u64"
+          },
+          {
+            "name": "change_count",
+            "docs": [
+              "Counts every change to members, rules, recipients and the freeze."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "member_count",
+            "type": "u8"
+          },
+          {
+            "name": "members",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "Member"
+                  }
+                },
+                8
+              ]
+            }
+          },
+          {
+            "name": "rule_count",
+            "type": "u8"
+          },
+          {
+            "name": "rules",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "Rule"
+                  }
+                },
+                8
+              ]
+            }
+          },
+          {
+            "name": "recipient_count",
+            "type": "u8"
+          },
+          {
+            "name": "recipients",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "Recipient"
+                  }
+                },
+                16
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "OrgCreated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by",
+            "type": "pubkey"
+          },
+          {
+            "name": "member_count",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OrgWallet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "dwallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "public_key",
+            "type": {
+              "array": [
+                "u8",
+                33
+              ]
+            }
+          },
+          {
+            "name": "eth_nonce",
+            "docs": [
+              "The next Ethereum nonce. The program assigns nonces, so two payments",
+              "can never be signed with the same one."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "btc_pubkey_hash",
+            "type": {
+              "array": [
+                "u8",
+                20
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Payment",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "index",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "chain",
+            "type": "u8"
+          },
+          {
+            "name": "recipient_len",
+            "type": "u8"
+          },
+          {
+            "name": "recipient",
+            "type": {
+              "array": [
+                "u8",
+                34
+              ]
+            }
+          },
+          {
+            "name": "amount",
+            "type": "u128"
+          },
+          {
+            "name": "memo",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "proposer",
+            "type": "u8"
+          },
+          {
+            "name": "created_at",
+            "type": "i64"
+          },
+          {
+            "name": "status",
+            "type": "u8"
+          },
+          {
+            "name": "rule_index",
+            "docs": [
+              "The rule that decided, or 255 when no rule matched, or 254 when the",
+              "organization was frozen."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "rule_name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "approvals_needed",
+            "type": "u8"
+          },
+          {
+            "name": "approvals",
+            "docs": [
+              "One bit per member index."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "rejections",
+            "type": "u16"
+          },
+          {
+            "name": "eth_chain_id",
+            "type": "u64"
+          },
+          {
+            "name": "eth_max_priority_fee_per_gas",
+            "type": "u64"
+          },
+          {
+            "name": "eth_max_fee_per_gas",
+            "type": "u64"
+          },
+          {
+            "name": "eth_gas_limit",
+            "type": "u64"
+          },
+          {
+            "name": "eth_nonce",
+            "type": "u64"
+          },
+          {
+            "name": "btc_fee",
+            "type": "u64"
+          },
+          {
+            "name": "btc_change",
+            "type": "u64"
+          },
+          {
+            "name": "btc_input_count",
+            "type": "u8"
+          },
+          {
+            "name": "btc_inputs",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "BtcInputArg"
+                  }
+                },
+                4
+              ]
+            }
+          },
+          {
+            "name": "solana_blockhash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "voucher_count",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PaymentDecided",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "payment",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "approve",
+            "type": "bool"
+          },
+          {
+            "name": "via_passkey",
+            "type": "bool"
+          },
+          {
+            "name": "approvals",
+            "type": "u8"
+          },
+          {
+            "name": "approvals_needed",
+            "type": "u8"
+          },
+          {
+            "name": "status",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PaymentProposed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "payment",
+            "type": "pubkey"
+          },
+          {
+            "name": "index",
+            "type": "u64"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "chain",
+            "type": "u8"
+          },
+          {
+            "name": "recipient",
+            "type": "bytes"
+          },
+          {
+            "name": "amount",
+            "type": "u128"
+          },
+          {
+            "name": "status",
+            "type": "u8"
+          },
+          {
+            "name": "rule_index",
+            "type": "u8"
+          },
+          {
+            "name": "rule_name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "approvals_needed",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PaymentSigning",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "payment",
+            "type": "pubkey"
+          },
+          {
+            "name": "voucher_count",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ProposeArgs",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "chain",
+            "type": "u8"
+          },
+          {
+            "name": "recipient",
+            "type": "bytes"
+          },
+          {
+            "name": "amount",
+            "type": "u128"
+          },
+          {
+            "name": "memo",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "eth_chain_id",
+            "type": "u64"
+          },
+          {
+            "name": "eth_max_priority_fee_per_gas",
+            "type": "u64"
+          },
+          {
+            "name": "eth_max_fee_per_gas",
+            "type": "u64"
+          },
+          {
+            "name": "eth_gas_limit",
+            "type": "u64"
+          },
+          {
+            "name": "btc_fee",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Recipient",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "chain",
+            "type": "u8"
+          },
+          {
+            "name": "len",
+            "type": "u8"
+          },
+          {
+            "name": "address",
+            "type": {
+              "array": [
+                "u8",
+                34
+              ]
+            }
+          },
+          {
+            "name": "name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "RecipientsChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "recipients",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "Recipient"
+                }
+              }
+            }
+          },
+          {
+            "name": "change",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Rule",
+      "docs": [
+        "One rule. `kind` says when it matches; `outcome` says what happens."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "kind",
+            "docs": [
+              "0 = amount above a limit, 1 = recipient not on the approved list,",
+              "2 = every payment."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "chains",
+            "docs": [
+              "Which chains the rule covers: bit 0 Solana, bit 1 Ethereum, bit 2",
+              "Bitcoin."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "outcome",
+            "docs": [
+              "0 = allow, 1 = needs approval, 2 = block."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "approvals",
+            "docs": [
+              "For \"needs approval\": how many approvals."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "limits",
+            "docs": [
+              "For \"amount above\": the limit per chain, in lamports, wei and",
+              "satoshis."
+            ],
+            "type": {
+              "array": [
+                "u128",
+                3
+              ]
+            }
+          },
+          {
+            "name": "name",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "RulesChanged",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "rule_count",
+            "type": "u8"
+          },
+          {
+            "name": "rules",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "Rule"
+                }
+              }
+            }
+          },
+          {
+            "name": "change",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "WalletRegistered",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "org",
+            "type": "pubkey"
+          },
+          {
+            "name": "by_member",
+            "type": "u8"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "dwallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          }
+        ]
+      }
+    }
+  ]
+}

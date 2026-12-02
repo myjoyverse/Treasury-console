@@ -1,0 +1,777 @@
+//! Rule flow tests: the rules program runs under LiteSVM against the real ika
+//! program (the test build in the ika pre-alpha repository).
+//!
+//! Build the program first: `npm run build:program` (or
+//! `cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/treasury-rules/Cargo.toml`).
+
+use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
+use ika_dwallet_litesvm_test::*;
+use sha2::{Digest, Sha256};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use treasury_rules as tr;
+
+const PROGRAM_SO: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../target/deploy/treasury_rules.so"
+);
+
+const LAMPORTS_PER_SOL: u128 = 1_000_000_000;
+const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
+
+// ── Conversions between the anchor and LiteSVM types ──
+
+fn pk(p: &anchor_lang::prelude::Pubkey) -> Pubkey {
+    Pubkey::new_from_array(p.to_bytes())
+}
+fn apk(p: &Pubkey) -> anchor_lang::prelude::Pubkey {
+    anchor_lang::prelude::Pubkey::new_from_array(p.to_bytes())
+}
+fn kp(k: &Keypair) -> anchor_lang::prelude::Pubkey {
+    apk(&keypair_pubkey(k))
+}
+
+fn ix(accounts: impl ToAccountMetas, data: impl InstructionData, extra: Vec<AccountMeta>) -> Instruction {
+    let mut metas: Vec<AccountMeta> = accounts
+        .to_account_metas(None)
+        .into_iter()
+        .map(|m| AccountMeta {
+            pubkey: pk(&m.pubkey),
+            is_signer: m.is_signer,
+            is_writable: m.is_writable,
+        })
+        .collect();
+    metas.extend(extra);
+    Instruction {
+        program_id: pk(&tr::ID),
+        accounts: metas,
+        data: data.data(),
+    }
+}
+
+fn name(text: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..text.len()].copy_from_slice(text.as_bytes());
+    out
+}
+
+fn pda(seeds: &[&[u8]]) -> Pubkey {
+    Pubkey::find_program_address(seeds, &pk(&tr::ID)).0
+}
+
+fn read<T: AccountDeserialize>(ctx: &DWalletTestContext, address: &Pubkey) -> T {
+    let data = ctx.get_account_data(address).expect("account exists");
+    T::try_deserialize(&mut &data[..]).expect("deserialize")
+}
+
+fn expect_error(result: Result<(), String>, code: u32) {
+    match result {
+        Ok(()) => panic!("expected custom error {code}, but the transaction succeeded"),
+        Err(e) => assert!(e.contains(&format!("Custom({code})")), "expected Custom({code}), got {e}"),
+    }
+}
+
+fn err_code(e: tr::TreasuryError) -> u32 {
+    6000 + e as u32
+}
+
+// ── The test organization ──
+
+struct Org {
+    org: Pubkey,
+    admin: Keypair,
+    bob: Keypair,
+    carol: Keypair,
+    auditor: Keypair,
+    sol_wallet: Pubkey,
+    sol_dwallet: Pubkey,
+    sol_key: [u8; 32],
+    k1_wallet: Pubkey,
+    k1_dwallet: Pubkey,
+    request_key: [u8; 32],
+    bob_passkey: p256::ecdsa::SigningKey,
+}
+
+const SOL_RECIPIENT: [u8; 32] = [21u8; 32];
+const ETH_RECIPIENT: [u8; 20] = [0xabu8; 20];
+
+fn btc_recipient_script() -> Vec<u8> {
+    let mut s = vec![0x00, 0x14];
+    s.extend_from_slice(&[0x5au8; 20]);
+    s
+}
+
+fn send(ctx: &mut DWalletTestContext, signers: &[&Keypair], ixs: &[Instruction]) -> Result<(), String> {
+    // A new blockhash for every transaction, so a retry of the same
+    // instructions is a new transaction.
+    ctx.svm.expire_blockhash();
+    let payer = ctx.clone_payer();
+    let mut all: Vec<&Keypair> = vec![&payer];
+    all.extend_from_slice(signers);
+    ctx.try_send_tx(&all, ixs).map(|_| ()).map_err(|f| format!("{f:?}"))
+}
+
+fn setup() -> (DWalletTestContext, Org) {
+    let mut ctx = DWalletTestContext::new();
+    ctx.deploy_program_at(&pk(&tr::ID), PROGRAM_SO);
+    let payer = ctx.clone_payer();
+
+    let admin = ctx.new_funded_keypair();
+    let bob = ctx.new_funded_keypair();
+    let carol = ctx.new_funded_keypair();
+    let auditor = ctx.new_funded_keypair();
+    let org_key = Keypair::new();
+    let org = pda(&[b"org", keypair_pubkey(&org_key).as_ref()]);
+    let request_key = [9u8; 32];
+
+    let members = vec![
+        tr::MemberInit { key: kp(&admin), role: tr::ROLE_ADMIN, name: name("Ops lead") },
+        tr::MemberInit { key: kp(&bob), role: tr::ROLE_APPROVER, name: name("Founder") },
+        tr::MemberInit { key: kp(&carol), role: tr::ROLE_APPROVER, name: name("Finance lead") },
+    ];
+    send(
+        &mut ctx,
+        &[&admin],
+        &[ix(
+            tr::accounts::CreateOrg {
+                org: apk(&org),
+                creator: kp(&admin),
+                payer: kp(&payer),
+                system_program: anchor_lang::system_program::ID,
+            },
+            tr::instruction::CreateOrg {
+                org_key: kp(&org_key),
+                name: name("Acme Labs"),
+                signer_request_key: request_key,
+                members,
+            },
+            vec![],
+        )],
+    )
+    .unwrap();
+
+    // An auditor, added after creation.
+    send(
+        &mut ctx,
+        &[&admin],
+        &[ix(
+            tr::accounts::AdminAction { org: apk(&org), admin: kp(&admin) },
+            tr::instruction::AddMember {
+                member: tr::MemberInit { key: kp(&auditor), role: tr::ROLE_AUDITOR, name: name("Auditor") },
+            },
+            vec![],
+        )],
+    )
+    .unwrap();
+
+    // Bob's passkey.
+    let bob_passkey = p256::ecdsa::SigningKey::from_slice(&[3u8; 32]).unwrap();
+    let compressed = bob_passkey.verifying_key().to_encoded_point(true);
+    let mut passkey = [0u8; 33];
+    passkey.copy_from_slice(compressed.as_bytes());
+    send(
+        &mut ctx,
+        &[&admin],
+        &[ix(
+            tr::accounts::AdminAction { org: apk(&org), admin: kp(&admin) },
+            tr::instruction::SetMemberPasskey { member_index: 1, passkey },
+            vec![],
+        )],
+    )
+    .unwrap();
+
+    // Two dWallets, owned by the admin, registered, then handed to the program.
+    let (cpi_authority, _) = ctx.cpi_authority_for(&pk(&tr::ID));
+    let sol_key = [33u8; 32];
+    let sol_dwallet = ctx.create_dwallet(&keypair_pubkey(&admin), CURVE_CURVE25519, 32, &sol_key);
+    let k1_key = k256::SecretKey::from_slice(&[5u8; 32]).unwrap().public_key();
+    let k1_bytes = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&k1_key, true);
+    let mut k1_padded = [0u8; 65];
+    k1_padded[..33].copy_from_slice(k1_bytes.as_bytes());
+    let k1_dwallet = ctx.create_dwallet(&keypair_pubkey(&admin), CURVE_SECP256K1, 33, &k1_padded);
+
+    let mut wallets = vec![];
+    for dwallet in [sol_dwallet, k1_dwallet] {
+        let wallet = pda(&[b"wallet", dwallet.as_ref()]);
+        send(
+            &mut ctx,
+            &[&admin],
+            &[ix(
+                tr::accounts::RegisterWallet {
+                    org: apk(&org),
+                    wallet: apk(&wallet),
+                    dwallet: apk(&dwallet),
+                    dwallet_owner: kp(&admin),
+                    admin: kp(&admin),
+                    payer: kp(&payer),
+                    system_program: anchor_lang::system_program::ID,
+                },
+                tr::instruction::RegisterWallet {},
+                vec![],
+            )],
+        )
+        .unwrap();
+        ctx.transfer_dwallet(&dwallet, &admin, &cpi_authority);
+        wallets.push(wallet);
+    }
+
+    let o = Org {
+        org,
+        admin,
+        bob,
+        carol,
+        auditor,
+        sol_wallet: wallets[0],
+        sol_dwallet,
+        sol_key,
+        k1_wallet: wallets[1],
+        k1_dwallet,
+        request_key,
+        bob_passkey,
+    };
+
+    // The three templates, in order: approved recipients only; a per-payment
+    // limit; and payments over a threshold need 2 of 3 approvers.
+    let rules = vec![
+        tr::Rule {
+            kind: tr::rules::KIND_RECIPIENT_NOT_APPROVED,
+            chains: 0b111,
+            outcome: tr::rules::OUTCOME_BLOCK,
+            approvals: 0,
+            limits: [0; 3],
+            name: name("Approved recipients only"),
+        },
+        tr::Rule {
+            kind: tr::rules::KIND_AMOUNT_ABOVE,
+            chains: 0b111,
+            outcome: tr::rules::OUTCOME_BLOCK,
+            approvals: 0,
+            limits: [10 * LAMPORTS_PER_SOL, WEI_PER_ETH, 10_000_000],
+            name: name("Per-payment limit"),
+        },
+        tr::Rule {
+            kind: tr::rules::KIND_AMOUNT_ABOVE,
+            chains: 0b111,
+            outcome: tr::rules::OUTCOME_NEEDS_APPROVAL,
+            approvals: 2,
+            limits: [LAMPORTS_PER_SOL, WEI_PER_ETH / 10, 1_000_000],
+            name: name("Large payments need 2 of 3"),
+        },
+    ];
+    admin_action(&mut ctx, &o, &o.admin, tr::instruction::SetRules { new_rules: rules }).unwrap();
+
+    let mut eth = [0u8; 34];
+    eth[..20].copy_from_slice(&ETH_RECIPIENT);
+    let mut sol = [0u8; 34];
+    sol[..32].copy_from_slice(&SOL_RECIPIENT);
+    let mut btc = [0u8; 34];
+    btc[..22].copy_from_slice(&btc_recipient_script());
+    let recipients = vec![
+        tr::Recipient { chain: tr::CHAIN_SOLANA, len: 32, address: sol, name: name("Payroll") },
+        tr::Recipient { chain: tr::CHAIN_ETHEREUM, len: 20, address: eth, name: name("Exchange") },
+        tr::Recipient { chain: tr::CHAIN_BITCOIN, len: 22, address: btc, name: name("Cold storage") },
+    ];
+    admin_action(&mut ctx, &o, &o.admin, tr::instruction::SetRecipients { recipients }).unwrap();
+
+    (ctx, o)
+}
+
+fn admin_action(
+    ctx: &mut DWalletTestContext,
+    o: &Org,
+    signer: &Keypair,
+    data: impl InstructionData,
+) -> Result<(), String> {
+    send(
+        ctx,
+        &[signer],
+        &[ix(tr::accounts::AdminAction { org: apk(&o.org), admin: kp(signer) }, data, vec![])],
+    )
+}
+
+fn propose_args(chain: u8, recipient: &[u8], amount: u128) -> tr::ProposeArgs {
+    tr::ProposeArgs {
+        chain,
+        recipient: recipient.to_vec(),
+        amount,
+        memo: name("test"),
+        eth_chain_id: 11155111,
+        eth_max_priority_fee_per_gas: 1_000_000_000,
+        eth_max_fee_per_gas: 30_000_000_000,
+        eth_gas_limit: 21_000,
+        btc_fee: 2_000,
+    }
+}
+
+/// Propose a payment and return its address.
+fn propose(
+    ctx: &mut DWalletTestContext,
+    o: &Org,
+    proposer: &Keypair,
+    wallet: &Pubkey,
+    args: tr::ProposeArgs,
+) -> Result<Pubkey, String> {
+    let org: tr::Org = read(ctx, &o.org);
+    let payment = pda(&[b"payment", o.org.as_ref(), &org.payment_count.to_le_bytes()]);
+    let payer = ctx.clone_payer();
+    send(
+        ctx,
+        &[proposer],
+        &[ix(
+            tr::accounts::ProposePayment {
+                org: apk(&o.org),
+                wallet: apk(wallet),
+                payment: apk(&payment),
+                proposer: kp(proposer),
+                payer: kp(&payer),
+                system_program: anchor_lang::system_program::ID,
+            },
+            tr::instruction::ProposePayment { args },
+            vec![],
+        )],
+    )?;
+    Ok(payment)
+}
+
+fn voucher(payment: &Pubkey, i: u8) -> Pubkey {
+    pda(&[b"voucher", payment.as_ref(), &[i]])
+}
+
+fn execute(
+    ctx: &mut DWalletTestContext,
+    o: &Org,
+    wallet: &Pubkey,
+    dwallet: &Pubkey,
+    payment: &Pubkey,
+    blockhash: [u8; 32],
+    btc_inputs: Vec<tr::BtcInputArg>,
+) -> Result<(), String> {
+    let (cpi_authority, bump) = ctx.cpi_authority_for(&pk(&tr::ID));
+    let count = if btc_inputs.is_empty() { 1 } else { btc_inputs.len() };
+    let extra = (0..count)
+        .map(|i| AccountMeta::new(voucher(payment, i as u8), false))
+        .collect();
+    let payer = ctx.clone_payer();
+    let coordinator = ctx.coordinator_pda;
+    let dwallet_program = ctx.dwallet_program_id;
+    send(
+        ctx,
+        &[],
+        &[ix(
+            tr::accounts::ExecutePayment {
+                org: apk(&o.org),
+                wallet: apk(wallet),
+                payment: apk(payment),
+                dwallet: apk(dwallet),
+                coordinator: apk(&coordinator),
+                program: tr::ID,
+                cpi_authority: apk(&cpi_authority),
+                dwallet_program: apk(&dwallet_program),
+                payer: kp(&payer),
+                system_program: anchor_lang::system_program::ID,
+            },
+            tr::instruction::ExecutePayment {
+                args: tr::ExecuteArgs { cpi_authority_bump: bump, solana_blockhash: blockhash, btc_inputs },
+            },
+            extra,
+        )],
+    )
+}
+
+fn decide_with_key(ctx: &mut DWalletTestContext, o: &Org, member: &Keypair, payment: &Pubkey, approve: bool) -> Result<(), String> {
+    send(
+        ctx,
+        &[member],
+        &[ix(
+            tr::accounts::DecideWithKey { org: apk(&o.org), payment: apk(payment), member: kp(member) },
+            tr::instruction::DecideWithKey { approve },
+            vec![],
+        )],
+    )
+}
+
+/// A WebAuthn assertion by `key` over `challenge`, as a browser makes it,
+/// with the secp256r1 precompile instruction that checks it.
+fn passkey_instructions(
+    o: &Org,
+    key: &p256::ecdsa::SigningKey,
+    member_index: u8,
+    payment: &Pubkey,
+    challenge: [u8; 32],
+    approve: bool,
+) -> Vec<Instruction> {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge);
+    let client_data = format!(
+        r#"{{"type":"webauthn.get","challenge":"{encoded}","origin":"https://console.example","crossOrigin":false}}"#
+    );
+    let mut authenticator_data = vec![7u8; 32]; // RP id hash
+    authenticator_data.push(0x05); // user present + user verified
+    authenticator_data.extend_from_slice(&[0, 0, 0, 1]); // counter
+    let mut message = authenticator_data.clone();
+    message.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
+
+    use p256::ecdsa::signature::Signer as _;
+    let signature: p256::ecdsa::Signature = key.sign(&message);
+    let signature = signature.normalize_s().unwrap_or(signature);
+    let public_key = key.verifying_key().to_encoded_point(true);
+
+    let public_key_offset: u16 = 16;
+    let signature_offset: u16 = public_key_offset + 33;
+    let message_offset: u16 = signature_offset + 64;
+    let mut data = vec![1u8, 0];
+    for v in [signature_offset, u16::MAX, public_key_offset, u16::MAX, message_offset, message.len() as u16, u16::MAX] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(public_key.as_bytes());
+    data.extend_from_slice(&signature.to_bytes());
+    data.extend_from_slice(&message);
+    let precompile = Instruction {
+        program_id: pk(&tr::passkey::SECP256R1_PROGRAM_ID),
+        accounts: vec![],
+        data,
+    };
+    let decide = ix(
+        tr::accounts::DecideWithPasskey {
+            org: apk(&o.org),
+            payment: apk(payment),
+            instructions: apk(&Pubkey::new_from_array(solana_instructions_sysvar_id())),
+        },
+        tr::instruction::DecideWithPasskey {
+            member_index,
+            approve,
+            client_data_json: client_data.into_bytes(),
+        },
+        vec![],
+    );
+    vec![precompile, decide]
+}
+
+fn solana_instructions_sysvar_id() -> [u8; 32] {
+    // Sysvar1nstructions1111111111111111111111111
+    bs58_decode("Sysvar1nstructions1111111111111111111111111")
+}
+
+fn bs58_decode(s: &str) -> [u8; 32] {
+    const A: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut n = [0u8; 32];
+    for c in s.bytes() {
+        let mut carry = A.iter().position(|x| *x == c).unwrap() as u32;
+        for b in n.iter_mut().rev() {
+            carry += (*b as u32) * 58;
+            *b = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+    }
+    n
+}
+
+fn keccak(data: &[u8]) -> [u8; 32] {
+    use sha3::{Digest as _, Keccak256};
+    Keccak256::digest(data).into()
+}
+
+/// Voucher fields (see the ika signature voucher reference).
+struct Voucher {
+    dwallet: [u8; 32],
+    digest: [u8; 32],
+    scheme: u16,
+    signing_key: Option<[u8; 32]>,
+}
+
+fn read_voucher(ctx: &DWalletTestContext, address: &Pubkey) -> Voucher {
+    let d = ctx.get_account_data(address).expect("voucher exists");
+    assert_eq!(d[0], DISC_SIGNATURE_VOUCHER);
+    Voucher {
+        dwallet: d[2..34].try_into().unwrap(),
+        digest: d[34..66].try_into().unwrap(),
+        scheme: u16::from_le_bytes([d[130], d[131]]),
+        signing_key: (d[132] == 1).then(|| d[133..165].try_into().unwrap()),
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Allowed, held and blocked payments
+// ═══════════════════════════════════════════════════════════════════
+
+#[test]
+fn allowed_solana_payment_is_signed_for_the_exact_transfer() {
+    let (mut ctx, o) = setup();
+    let amount = LAMPORTS_PER_SOL / 2; // under the 1 SOL approval threshold
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, amount)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.rule_index, tr::rules::NO_RULE);
+
+    let blockhash = [77u8; 32];
+    execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, blockhash, vec![]).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_SIGNING);
+
+    let expected = tr::messages::solana_transfer_message(&o.sol_key, &SOL_RECIPIENT, amount as u64, &blockhash);
+    let v = read_voucher(&ctx, &voucher(&payment, 0));
+    assert_eq!(v.digest, keccak(&expected));
+    assert_eq!(v.dwallet, o.sol_dwallet.to_bytes());
+    assert_eq!(v.scheme, 5);
+    assert_eq!(v.signing_key, Some(o.request_key));
+
+    // A payment is signed once.
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &payment, [78u8; 32], vec![]),
+        err_code(tr::TreasuryError::NotReady),
+    );
+}
+
+#[test]
+fn large_payment_waits_for_a_second_approver_by_passkey() {
+    let (mut ctx, o) = setup();
+    // 0.5 ETH: over the 0.1 ETH threshold, under the 1 ETH limit.
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, WEI_PER_ETH / 2)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_NEEDS_APPROVAL);
+    assert_eq!(p.approvals_needed, 2);
+    assert_eq!(p.approvals.count_ones(), 1, "the request counts as the proposer's approval");
+    assert_eq!(&p.rule_name[..26], b"Large payments need 2 of 3");
+
+    // Not ready yet.
+    expect_error(
+        execute(&mut ctx, &o, &o.k1_wallet, &o.k1_dwallet, &payment, [0; 32], vec![]),
+        err_code(tr::TreasuryError::NotReady),
+    );
+
+    // Bob approves on his phone with his passkey.
+    let challenge = tr::decision_challenge(&apk(&payment), true);
+    let ixs = passkey_instructions(&o, &o.bob_passkey, 1, &payment, challenge, true);
+    send(&mut ctx, &[], &ixs).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+
+    execute(&mut ctx, &o, &o.k1_wallet, &o.k1_dwallet, &payment, [0; 32], vec![]).unwrap();
+    let w: tr::OrgWallet = read(&ctx, &o.k1_wallet);
+    assert_eq!(w.eth_nonce, 1, "the program assigns Ethereum nonces");
+    let expected = tr::messages::eth_transfer_message(&tr::messages::EthTransfer {
+        chain_id: 11155111,
+        nonce: 0,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 30_000_000_000,
+        gas_limit: 21_000,
+        to: ETH_RECIPIENT,
+        value: WEI_PER_ETH / 2,
+    });
+    let v = read_voucher(&ctx, &voucher(&payment, 0));
+    assert_eq!(v.digest, keccak(&expected));
+    assert_eq!(v.scheme, 0);
+}
+
+#[test]
+fn payment_to_unknown_recipient_is_blocked_with_the_rule_name() {
+    let (mut ctx, o) = setup();
+    let stranger = [0xcdu8; 20];
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &stranger, 1000)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 0);
+    assert_eq!(&p.rule_name[..24], b"Approved recipients only");
+    expect_error(
+        execute(&mut ctx, &o, &o.k1_wallet, &o.k1_dwallet, &payment, [0; 32], vec![]),
+        err_code(tr::TreasuryError::NotReady),
+    );
+    expect_error(
+        decide_with_key(&mut ctx, &o, &o.bob, &payment, true),
+        err_code(tr::TreasuryError::NotAwaitingApproval),
+    );
+}
+
+#[test]
+fn payment_over_the_limit_is_blocked() {
+    let (mut ctx, o) = setup();
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 11 * LAMPORTS_PER_SOL)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(&p.rule_name[..17], b"Per-payment limit");
+}
+
+#[test]
+fn rule_order_decides_first_match() {
+    let (mut ctx, o) = setup();
+    // Over the limit AND to an unknown recipient: the first rule wins.
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &[1u8; 32], 11 * LAMPORTS_PER_SOL)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.rule_index, 0);
+}
+
+#[test]
+fn bitcoin_payment_signs_every_input() {
+    let (mut ctx, o) = setup();
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_BITCOIN, &btc_recipient_script(), 300_000)).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+    let inputs = vec![
+        tr::BtcInputArg { txid: [1u8; 32], vout: 0, value: 200_000 },
+        tr::BtcInputArg { txid: [2u8; 32], vout: 1, value: 150_000 },
+    ];
+    // Too little money.
+    expect_error(
+        execute(&mut ctx, &o, &o.k1_wallet, &o.k1_dwallet, &payment, [0; 32], inputs[..1].to_vec()),
+        err_code(tr::TreasuryError::InsufficientFunds),
+    );
+    execute(&mut ctx, &o, &o.k1_wallet, &o.k1_dwallet, &payment, [0; 32], inputs).unwrap();
+    for i in 0..2 {
+        let v = read_voucher(&ctx, &voucher(&payment, i));
+        assert_eq!(v.scheme, 2);
+    }
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.btc_change, 350_000 - 300_000 - 2_000);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Who may do what
+// ═══════════════════════════════════════════════════════════════════
+
+#[test]
+fn outsiders_and_auditors_cannot_pay_or_approve() {
+    let (mut ctx, o) = setup();
+    let outsider = ctx.new_funded_keypair();
+    expect_error(
+        propose(&mut ctx, &o, &outsider, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 1)).map(|_| ()),
+        err_code(tr::TreasuryError::UnknownMember),
+    );
+    expect_error(
+        propose(&mut ctx, &o, &o.auditor, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 1)).map(|_| ()),
+        err_code(tr::TreasuryError::NotAllowedForRole),
+    );
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, WEI_PER_ETH / 2)).unwrap();
+    expect_error(
+        decide_with_key(&mut ctx, &o, &o.auditor, &payment, true),
+        err_code(tr::TreasuryError::NotAllowedForRole),
+    );
+    expect_error(
+        decide_with_key(&mut ctx, &o, &o.admin, &payment, true),
+        err_code(tr::TreasuryError::AlreadyDecided),
+    );
+    // Only admins change rules.
+    expect_error(
+        admin_action(&mut ctx, &o, &o.bob, tr::instruction::SetRules { new_rules: vec![] }),
+        err_code(tr::TreasuryError::NotAllowedForRole),
+    );
+}
+
+#[test]
+fn passkey_approval_for_another_payment_is_refused() {
+    let (mut ctx, o) = setup();
+    let first = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, WEI_PER_ETH / 2)).unwrap();
+    let second = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, WEI_PER_ETH / 2)).unwrap();
+    // An assertion made for the first payment, sent for the second.
+    let challenge = tr::decision_challenge(&apk(&first), true);
+    let ixs = passkey_instructions(&o, &o.bob_passkey, 1, &second, challenge, true);
+    expect_error(send(&mut ctx, &[], &ixs), err_code(tr::TreasuryError::ChallengeMismatch));
+    // An approval assertion cannot be used to reject.
+    let ixs = passkey_instructions(&o, &o.bob_passkey, 1, &first, challenge, false);
+    expect_error(send(&mut ctx, &[], &ixs), err_code(tr::TreasuryError::ChallengeMismatch));
+    // Carol has no passkey: Bob's assertion does not count for her.
+    let ixs = passkey_instructions(&o, &o.bob_passkey, 2, &first, challenge, true);
+    expect_error(send(&mut ctx, &[], &ixs), err_code(tr::TreasuryError::PasskeyMismatch));
+}
+
+#[test]
+fn two_rejections_reject_a_held_payment() {
+    let (mut ctx, o) = setup();
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, WEI_PER_ETH / 2)).unwrap();
+    decide_with_key(&mut ctx, &o, &o.bob, &payment, false).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_NEEDS_APPROVAL);
+    decide_with_key(&mut ctx, &o, &o.carol, &payment, false).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_REJECTED);
+}
+
+#[test]
+fn a_payment_cannot_use_another_wallets_dwallet() {
+    let (mut ctx, o) = setup();
+    let payment = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 1000)).unwrap();
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.k1_dwallet, &payment, [1; 32], vec![]),
+        err_code(tr::TreasuryError::WrongWallet),
+    );
+    // And a payment cannot name a wallet for the wrong chain.
+    expect_error(
+        propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, 1)).map(|_| ()),
+        err_code(tr::TreasuryError::WrongChain),
+    );
+}
+
+#[test]
+fn only_the_dwallet_owner_can_register_it() {
+    let (mut ctx, o) = setup();
+    let someone = ctx.new_funded_keypair();
+    let dwallet = ctx.create_dwallet(&keypair_pubkey(&someone), CURVE_CURVE25519, 32, &[44u8; 32]);
+    let wallet = pda(&[b"wallet", dwallet.as_ref()]);
+    let payer = ctx.clone_payer();
+    let result = send(
+        &mut ctx,
+        &[&o.admin],
+        &[ix(
+            tr::accounts::RegisterWallet {
+                org: apk(&o.org),
+                wallet: apk(&wallet),
+                dwallet: apk(&dwallet),
+                dwallet_owner: kp(&o.admin),
+                admin: kp(&o.admin),
+                payer: kp(&payer),
+                system_program: anchor_lang::system_program::ID,
+            },
+            tr::instruction::RegisterWallet {},
+            vec![],
+        )],
+    );
+    expect_error(result, err_code(tr::TreasuryError::NotDWalletOwner));
+}
+
+#[test]
+fn too_high_fees_are_refused() {
+    let (mut ctx, o) = setup();
+    let mut args = propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, 1000);
+    args.eth_max_fee_per_gas = 1_000_000_000_000; // 1,000 gwei * 21,000 = 0.021 ETH
+    expect_error(
+        propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).map(|_| ()),
+        err_code(tr::TreasuryError::FeeTooHigh),
+    );
+    let mut args = propose_args(tr::CHAIN_BITCOIN, &btc_recipient_script(), 10_000);
+    args.btc_fee = 60_000;
+    expect_error(
+        propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).map(|_| ()),
+        err_code(tr::TreasuryError::FeeTooHigh),
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Freeze
+// ═══════════════════════════════════════════════════════════════════
+
+#[test]
+fn freeze_blocks_payments_and_approvals_until_an_admin_unfreezes() {
+    let (mut ctx, o) = setup();
+    let held = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, WEI_PER_ETH / 2)).unwrap();
+    let ready = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 1000)).unwrap();
+
+    // An approver can freeze.
+    admin_action(&mut ctx, &o, &o.bob, tr::instruction::Freeze {}).unwrap();
+
+    let blocked = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 1000)).unwrap();
+    let p: tr::Payment = read(&ctx, &blocked);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(&p.rule_name[..19], b"Payments are frozen");
+    expect_error(decide_with_key(&mut ctx, &o, &o.carol, &held, true), err_code(tr::TreasuryError::Frozen));
+    expect_error(
+        execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &ready, [1; 32], vec![]),
+        err_code(tr::TreasuryError::Frozen),
+    );
+
+    // Only an admin can unfreeze.
+    expect_error(
+        admin_action(&mut ctx, &o, &o.bob, tr::instruction::Unfreeze {}),
+        err_code(tr::TreasuryError::NotAllowedForRole),
+    );
+    admin_action(&mut ctx, &o, &o.admin, tr::instruction::Unfreeze {}).unwrap();
+    execute(&mut ctx, &o, &o.sol_wallet, &o.sol_dwallet, &ready, [1; 32], vec![]).unwrap();
+}

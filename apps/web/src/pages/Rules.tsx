@@ -1,0 +1,376 @@
+/**
+ * Rule setup. Each rule reads as one sentence with blanks to fill in, in the
+ * order the rules are checked. The rule's name is what people see when the
+ * rule stops a payment.
+ */
+import { type ApprovedRecipient, type Chain, CHAINS, type RuleTemplate, SYMBOL } from '@treasury/core';
+import { Fragment, useEffect, useState } from 'react';
+
+import { useConsole } from '../App.tsx';
+import { approxUsd, usePrices } from '../prices.ts';
+import { rules } from '../rules.ts';
+import { chainName, ErrorNote, PageHead, shortAddress, useAction } from '../ui.tsx';
+
+const MAX_RULES = 8;
+const MAX_RECIPIENTS = 16;
+
+const NEW_RULE: Record<RuleTemplate['template'], () => RuleTemplate> = {
+	'approved-recipients-only': () => ({ template: 'approved-recipients-only', name: 'Only pay approved recipients', chains: [...CHAINS] }),
+	'per-payment-limit': () => ({
+		template: 'per-payment-limit',
+		name: 'Single payment limit',
+		limits: { solana: '10', ethereum: '1', bitcoin: '0.05' },
+	}),
+	'approval-over-threshold': () => ({
+		template: 'approval-over-threshold',
+		name: 'Second approval for large payments',
+		thresholds: { solana: '1', ethereum: '0.1', bitcoin: '0.005' },
+		approvals: 2,
+	}),
+};
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+export function Rules() {
+	const { org, me, reload } = useConsole();
+	const isAdmin = me?.role === 'admin';
+	const [draft, setDraft] = useState<RuleTemplate[]>(org.rules);
+	const [baseline, setBaseline] = useState<RuleTemplate[]>(org.rules);
+	const save = useAction();
+	const prices = usePrices();
+	const approvers = org.members.filter((m) => m.role !== 'auditor').length;
+
+	// Follow changes saved elsewhere, unless there are unsaved edits here.
+	useEffect(() => {
+		if (!same(org.rules, baseline)) {
+			if (same(draft, baseline)) setDraft(org.rules);
+			setBaseline(org.rules);
+		}
+	}, [org.rules]); // eslint-disable-line react-hooks/exhaustive-deps
+
+	const dirty = !same(draft, org.rules);
+	const problems = draft.flatMap((r, i) => ruleProblems(r, approvers).map((p) => `Rule ${i + 1}: ${p}`));
+
+	const update = (i: number, r: RuleTemplate) => setDraft(draft.map((x, j) => (j === i ? r : x)));
+	const move = (i: number, d: -1 | 1) => {
+		const next = [...draft];
+		[next[i], next[i + d]] = [next[i + d], next[i]];
+		setDraft(next);
+	};
+
+	return (
+		<>
+			<PageHead title="Rules">
+				Every payment request is checked against these rules, from the top. The first rule that applies decides what
+				happens. People see a rule's name when it stops their payment.
+			</PageHead>
+
+			<section className="section">
+				<fieldset disabled={!isAdmin} style={{ border: 0, padding: 0, margin: 0 }}>
+					<ol className="rulebook" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+						{draft.map((r, i) => (
+							<li className="rule" key={i}>
+								<div className="order" aria-hidden>
+									{i + 1}
+								</div>
+								<div>
+									<div className="name">
+										<input
+											aria-label={`Name of rule ${i + 1}`}
+											maxLength={32}
+											value={r.name}
+											onChange={(e) => update(i, { ...r, name: e.target.value })}
+										/>
+									</div>
+									<RuleSentence rule={r} onChange={(x) => update(i, x)} approvers={approvers} prices={prices} />
+								</div>
+								{isAdmin && (
+									<div className="tools">
+										<button type="button" className="quiet" disabled={i === 0} onClick={() => move(i, -1)} aria-label={`Move rule ${i + 1} up`}>
+											Up
+										</button>
+										<button
+											type="button"
+											className="quiet"
+											disabled={i === draft.length - 1}
+											onClick={() => move(i, 1)}
+											aria-label={`Move rule ${i + 1} down`}
+										>
+											Down
+										</button>
+										<button type="button" className="quiet" onClick={() => setDraft(draft.filter((_, j) => j !== i))}>
+											Remove
+										</button>
+									</div>
+								)}
+							</li>
+						))}
+					</ol>
+					<p className="otherwise">
+						{draft.length === 0 ? 'With no rules, every payment is sent.' : 'If no rule applies, the payment is sent.'}
+					</p>
+
+					{isAdmin && draft.length < MAX_RULES && (
+						<div className="rulebook-foot">
+							<span className="muted">Add a rule:</span>
+							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['approved-recipients-only']()])}>
+								Approved recipients only
+							</button>
+							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['per-payment-limit']()])}>
+								Limit per payment
+							</button>
+							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['approval-over-threshold']()])}>
+								Second approval above an amount
+							</button>
+						</div>
+					)}
+				</fieldset>
+
+				{isAdmin ? (
+					<div className="stack" style={{ marginTop: '1.5rem' }}>
+						{problems.length > 0 && dirty && (
+							<ul className="error" style={{ margin: 0, paddingLeft: '2rem' }}>
+								{problems.map((p) => (
+									<li key={p}>{p}</li>
+								))}
+							</ul>
+						)}
+						<ErrorNote error={save.error} />
+						<div className="row">
+							<button
+								type="button"
+								disabled={!dirty || problems.length > 0 || save.busy}
+								onClick={() =>
+									void save.run(async () => {
+										await rules.setRules(draft.map((r) => ({ ...r, name: r.name.trim() })));
+										await reload();
+									})
+								}
+							>
+								{save.busy ? 'Saving rules…' : 'Save rules'}
+							</button>
+							{dirty && !save.busy && (
+								<button type="button" className="quiet" onClick={() => setDraft(org.rules)}>
+									Discard changes
+								</button>
+							)}
+							{!dirty && <span className="small muted">All changes saved. Each change is recorded in History.</span>}
+						</div>
+					</div>
+				) : (
+					<p className="notice" style={{ marginTop: '1.5rem' }}>
+						Only admins can change rules.
+					</p>
+				)}
+			</section>
+
+			<Recipients />
+		</>
+	);
+}
+
+function ruleProblems(r: RuleTemplate, approvers: number): string[] {
+	const out: string[] = [];
+	if (!r.name.trim()) out.push('give it a name');
+	const amounts = r.template === 'per-payment-limit' ? r.limits : r.template === 'approval-over-threshold' ? r.thresholds : null;
+	if (amounts) {
+		const set = Object.values(amounts).filter((v) => v !== undefined && v !== '');
+		if (set.length === 0) out.push('fill in at least one amount');
+		if (set.some((v) => !/^\d+(\.\d+)?$/.test(v!) || Number(v) < 0)) out.push('amounts must be plain numbers, like 0.5');
+	}
+	if (r.template === 'approved-recipients-only' && r.chains.length === 0) out.push('pick at least one network');
+	if (r.template === 'approval-over-threshold' && (r.approvals < 1 || r.approvals > approvers)) {
+		out.push(`the number of approvals must be between 1 and ${approvers}, the number of people who can approve`);
+	}
+	return out;
+}
+
+type Prices = ReturnType<typeof usePrices>;
+
+function RuleSentence({
+	rule,
+	onChange,
+	approvers,
+	prices,
+}: {
+	rule: RuleTemplate;
+	onChange: (r: RuleTemplate) => void;
+	approvers: number;
+	prices: Prices;
+}) {
+	if (rule.template === 'approved-recipients-only') {
+		const toggle = (c: Chain) =>
+			onChange({ ...rule, chains: rule.chains.includes(c) ? rule.chains.filter((x) => x !== c) : CHAINS.filter((x) => x === c || rule.chains.includes(x)) });
+		return (
+			<p className="sentence">
+				<span className="verdict block">Block</span> any payment on{' '}
+				{CHAINS.map((c, i) => (
+					<Fragment key={c}>
+						<label style={{ display: 'inline', fontSize: 'inherit', fontWeight: 600 }}>
+							<input type="checkbox" checked={rule.chains.includes(c)} onChange={() => toggle(c)} style={{ width: 'auto', marginRight: '0.25rem' }} />
+							{chainName(c)}
+						</label>
+						{i < CHAINS.length - 2 ? ', ' : i === CHAINS.length - 2 ? ' or ' : ''}
+					</Fragment>
+				))}{' '}
+				to an address that is not on the approved list below.
+			</p>
+		);
+	}
+	if (rule.template === 'per-payment-limit') {
+		return (
+			<p className="sentence">
+				<span className="verdict block">Block</span> any single payment over{' '}
+				<Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} />.
+			</p>
+		);
+	}
+	return (
+		<p className="sentence">
+			<span className="verdict held">Hold</span> any payment over{' '}
+			<Amounts values={rule.thresholds} onChange={(thresholds) => onChange({ ...rule, thresholds })} prices={prices} /> until{' '}
+			<select
+				aria-label="Approvals needed"
+				value={rule.approvals}
+				onChange={(e) => onChange({ ...rule, approvals: Number(e.target.value) })}
+			>
+				{Array.from({ length: Math.max(approvers, rule.approvals) }, (_, i) => i + 1).map((n) => (
+					<option key={n} value={n}>
+						{n === 1 ? 'one person has' : `${['', '', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'][n] ?? n} people have`}
+					</option>
+				))}
+			</select>{' '}
+			approved it. The person who asks for the payment counts as one approval.
+		</p>
+	);
+}
+
+function Amounts({
+	values,
+	onChange,
+	prices,
+}: {
+	values: Partial<Record<Chain, string>>;
+	onChange: (v: Partial<Record<Chain, string>>) => void;
+	prices: Prices;
+}) {
+	return (
+		<>
+			{CHAINS.map((c, i) => (
+				<Fragment key={c}>
+					<input
+						className="amount"
+						inputMode="decimal"
+						aria-label={`Amount in ${SYMBOL[c]}`}
+						placeholder="no limit"
+						title={approxUsd(prices, c, values[c] ?? null) ?? undefined}
+						value={values[c] ?? ''}
+						onChange={(e) => {
+							const v = e.target.value.replace(',', '.');
+							const next = { ...values };
+							if (v === '') delete next[c];
+							else next[c] = v;
+							onChange(next);
+						}}
+					/>{' '}
+					{SYMBOL[c]}
+					{i < CHAINS.length - 2 ? ', ' : i === CHAINS.length - 2 ? ' or ' : ''}
+				</Fragment>
+			))}
+		</>
+	);
+}
+
+function Recipients() {
+	const { org, me, reload } = useConsole();
+	const isAdmin = me?.role === 'admin';
+	const [draft, setDraft] = useState<ApprovedRecipient>({ chain: 'solana', address: '', name: '' });
+	const save = useAction();
+
+	const apply = (list: ApprovedRecipient[]) =>
+		save.run(async () => {
+			await rules.setApprovedRecipients(list);
+			await reload();
+		});
+
+	return (
+		<section className="section">
+			<h2>Approved recipients</h2>
+			<p className="muted" style={{ marginBottom: '1rem' }}>
+				The people and companies the treasury pays. A rule above can block payments to anyone not on this list.
+			</p>
+			{org.recipients.length === 0 ? (
+				<p className="muted">No approved recipients yet.</p>
+			) : (
+				<table>
+					<thead>
+						<tr>
+							<th>Name</th>
+							<th>Network</th>
+							<th>Address</th>
+							{isAdmin && <th />}
+						</tr>
+					</thead>
+					<tbody>
+						{org.recipients.map((r, i) => (
+							<tr key={`${r.chain}:${r.address}`}>
+								<td>{r.name}</td>
+								<td>{chainName(r.chain)}</td>
+								<td className="mono" title={r.address}>
+									{shortAddress(r.address)}
+								</td>
+								{isAdmin && (
+									<td className="num">
+										<button type="button" className="quiet" disabled={save.busy} onClick={() => void apply(org.recipients.filter((_, j) => j !== i))}>
+											Remove
+										</button>
+									</td>
+								)}
+							</tr>
+						))}
+					</tbody>
+				</table>
+			)}
+
+			{isAdmin && org.recipients.length < MAX_RECIPIENTS && (
+				<form
+					className="sheet"
+					style={{ marginTop: '1rem' }}
+					onSubmit={(e) => {
+						e.preventDefault();
+						void apply([...org.recipients, { ...draft, name: draft.name.trim(), address: draft.address.trim() }]).then(
+							(ok) => ok && setDraft({ chain: draft.chain, address: '', name: '' }),
+						);
+					}}
+				>
+					<div className="fields">
+						<div>
+							<label htmlFor="rc-name">Name</label>
+							<input id="rc-name" maxLength={32} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Acme Supplies" />
+						</div>
+						<div>
+							<label htmlFor="rc-chain">Network</label>
+							<select id="rc-chain" value={draft.chain} onChange={(e) => setDraft({ ...draft, chain: e.target.value as Chain })}>
+								{CHAINS.map((c) => (
+									<option key={c} value={c}>
+										{chainName(c)}
+									</option>
+								))}
+							</select>
+						</div>
+					</div>
+					<div className="field" style={{ marginTop: '1rem' }}>
+						<label htmlFor="rc-address">Their address on {chainName(draft.chain)}</label>
+						<input id="rc-address" className="mono" value={draft.address} onChange={(e) => setDraft({ ...draft, address: e.target.value })} />
+					</div>
+					<ErrorNote error={save.error} />
+					<div className="row" style={{ marginTop: '1rem' }}>
+						<button type="submit" className="secondary" disabled={!draft.name.trim() || !draft.address.trim() || save.busy}>
+							{save.busy ? 'Saving…' : 'Add recipient'}
+						</button>
+					</div>
+				</form>
+			)}
+		</section>
+	);
+}

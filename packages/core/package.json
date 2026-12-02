@@ -1,0 +1,28 @@
+{
+  "name": "@treasury/core",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Shared code: the rules interface, the rules program client, and the chain helpers.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@anchor-lang/core": "1.2.2",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
+    "@solana/web3.js": "^1.98.4",
+    "bitcoinjs-lib": "^7.0.5",
+    "bn.js": "^5.2.5",
+    "bs58": "^6.0.0",
+    "buffer": "^6.0.3",
+    "viem": "^2.58.8"
+  },
+  "devDependencies": {
+    "@types/bn.js": "^5.2.0",
+    "vitest": "^5.1.2"
+  }
+}

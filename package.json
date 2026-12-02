@@ -1,0 +1,31 @@
+{
+  "name": "treasury-console",
+  "private": true,
+  "type": "module",
+  "description": "Treasury console prototype on the ika devnet pre-alpha. Test funds only. Not secure.",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build:program": "cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/treasury-rules/Cargo.toml -- --features devnet-pre-alpha",
+    "build:program:test": "cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/treasury-rules/Cargo.toml",
+    "idl": "mkdir -p target/idl && anchor idl build -p treasury-rules -o target/idl/treasury_rules.json && cp target/idl/treasury_rules.json packages/core/src/idl/treasury_rules.json",
+    "test:program": "npm run build:program:test && cargo test -p treasury-rules",
+    "test": "npm run test -w @treasury/core && npm run test -w @treasury/server",
+    "typecheck": "tsc -p packages/core && tsc -p apps/server && tsc -p apps/web",
+    "setup": "tsx scripts/setup.ts",
+    "dev": "concurrently -n server,web -c blue,green \"npm run dev -w @treasury/server\" \"npm run dev -w @treasury/web\"",
+    "phone": "tsx scripts/phone.ts",
+    "demo-addresses": "tsx scripts/demo-addresses.ts",
+    "test:devnet": "npm run test:devnet -w @treasury/server"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "tsx": "^4.23.0",
+    "typescript": "^6.0.3"
+  }
+}
