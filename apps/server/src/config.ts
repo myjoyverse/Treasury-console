@@ -21,8 +21,8 @@ export const paths = {
 	dwallet: (curve: string) => resolve(STATE_DIR, `dwallet-${curve.toLowerCase()}.json`),
 	sent: resolve(STATE_DIR, 'sent.json'),
 	passkeys: resolve(STATE_DIR, 'pending-passkeys.json'),
-	/** The https address the phone uses, written by `npm run phone`. */
-	phoneUrl: resolve(STATE_DIR, 'phone-url.txt'),
+	/** The https address the phone uses, and whether it is permanent: written by `npm run phone`. */
+	phoneUrl: resolve(STATE_DIR, 'phone.json'),
 	envFile: resolve(ROOT, '.env'),
 };
 

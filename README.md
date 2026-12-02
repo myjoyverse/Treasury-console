@@ -22,7 +22,8 @@ policy engine can replace the program later without changing the screens.
 | Node.js 22.12 or newer | Runs everything | [nodejs.org](https://nodejs.org) |
 | Rust | Builds the rules program | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 | Solana CLI (Agave) | Deploys the rules program | `sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"` |
-| cloudflared | Lets your phone reach the console (passkeys need https) | macOS: `brew install cloudflared`. Others: [Cloudflare's downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
+| ngrok (recommended) | Gives your phone a permanent https address for the console (passkeys need https) | macOS: `brew install ngrok`. Others: [ngrok's downloads](https://ngrok.com/download) |
+| or cloudflared | A temporary address instead, with no account | macOS: `brew install cloudflared`. Others: [Cloudflare's downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
 | A phone with passkeys | Approving payments | iPhone (iOS 16+) or Android 9+ with a screen lock |
 
 You do not need Anchor or any wallet app.
@@ -110,16 +111,45 @@ In a second terminal, run:
 npm run phone
 ```
 
-and keep it running. It gives the console a temporary https address that your
-phone can reach. On the People page, choose **Set up their phone** next to the
+and keep it running. It gives the console an https address that your phone
+can reach. Set up the permanent address first (next section), or it uses a
+temporary one. On the People page, choose **Set up their phone** next to the
 approver. Scan the code with the phone's camera, open the link and create a
 passkey. Back on the People page, **Accept passkey**.
 
 On the phone, go to approvals, open the held payment and approve it with your
 fingerprint or face. The payment is sent within a minute or two.
 
-The phone address changes each time `npm run phone` restarts, and a passkey
-belongs to one address. After a restart, set up the phone again.
+A passkey belongs to the web address it was created on. With the permanent
+address, passkeys keep working when `npm run phone` restarts. With the
+temporary one, the address changes on each restart and phones need setting up
+again. The People page says which one is in use.
+
+#### A permanent phone address (ngrok, free)
+
+Do this once:
+
+1. Create a free account at [ngrok.com](https://ngrok.com) and install ngrok
+   (see "What you need").
+2. On the ngrok dashboard, copy your authtoken.
+3. On the dashboard's Domains page, take your free domain (it looks like
+   `something.ngrok-free.app`).
+4. In `.env`, fill in both:
+
+   ```sh
+   PHONE_URL=https://something.ngrok-free.app
+   NGROK_AUTHTOKEN=paste-your-token-here
+   ```
+
+   `.env` is ignored by git, so the token stays on this computer. If your
+   `.env` is older and lacks these lines, add them.
+5. Restart `npm run dev` (it reads the address at start), then run
+   `npm run phone`.
+
+The first time a phone opens the address, ngrok shows its own warning page
+about visiting the site. Tap **Visit Site**. Anyone who has the address can
+open the console page, as with the temporary address; approving still needs a
+member's passkey.
 
 ### 6. See why a payment was blocked
 
