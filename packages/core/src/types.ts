@@ -53,7 +53,23 @@ export type RuleTemplate =
 			name: string;
 			thresholds: Partial<Record<Chain, string>>;
 			approvals: number;
+	  }
+	| {
+			/**
+			 * A wait before large payments are sent, starting once they are fully
+			 * approved. Time locks add to the other rules: every one that applies
+			 * counts, and the longest wait wins.
+			 */
+			template: 'time-lock';
+			name: string;
+			thresholds: Partial<Record<Chain, string>>;
+			/** From 60 seconds to 7 days. */
+			delaySeconds: number;
 	  };
+
+/** The shortest and longest time lock, in seconds. */
+export const TIME_LOCK_MIN_SECONDS = 60;
+export const TIME_LOCK_MAX_SECONDS = 7 * 24 * 60 * 60;
 
 export type Outcome = 'allow' | 'needs-approval' | 'block';
 
@@ -64,6 +80,8 @@ export interface RuleDecision {
 	/** Which rule decided, counted from 0; null when no rule matched. */
 	ruleIndex: number | null;
 	approvalsNeeded: number;
+	/** The time lock that applies, if any: how long the payment waits once approved. */
+	timeLock: { seconds: number; ruleName: string } | null;
 }
 
 export interface PaymentDraft {
@@ -78,11 +96,15 @@ export interface PaymentDraft {
 export type PaymentStatus =
 	| 'needs-approval'
 	| 'ready'
+	/** Fully approved, waiting out its time lock. */
+	| 'waiting'
 	| 'blocked'
 	| 'rejected'
 	| 'signing'
 	| 'sent'
-	| 'failed';
+	| 'failed'
+	/** Cancelled after approval, before it was sent. */
+	| 'cancelled';
 
 export interface Payment {
 	id: string;
@@ -99,6 +121,9 @@ export interface Payment {
 	approvedBy: string[];
 	rejectedBy: string[];
 	createdAt: number;
+	/** When it may be sent (milliseconds), once fully approved; else null. */
+	releaseAt: number | null;
+	cancelledBy: string | null;
 	/** The chain's transaction id once sent. */
 	txid: string | null;
 	explorerUrl: string | null;
@@ -135,6 +160,7 @@ export type HistoryKind =
 	| 'wallet'
 	| 'payment'
 	| 'decision'
+	| 'cancel'
 	| 'signing'
 	| 'sent';
 

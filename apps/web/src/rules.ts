@@ -104,9 +104,10 @@ export async function createPasskey(memberIndex: number, memberName: string, org
 	localStorage.setItem(PASSKEY_STORAGE, JSON.stringify({ memberIndex, memberName, credentialId } satisfies PhonePasskey));
 }
 
-async function decideWithPasskey(paymentId: string, memberIndex: number, approve: boolean): Promise<void> {
+/** Approve, reject or cancel a payment with this phone's passkey. */
+async function actWithPasskey(paymentId: string, memberIndex: number, action: 'approve' | 'reject' | 'cancel'): Promise<void> {
 	const saved = phonePasskey();
-	const { challenge } = await api<{ challenge: string }>(`/passkey/challenge?paymentId=${paymentId}&approve=${approve}`);
+	const { challenge } = await api<{ challenge: string }>(`/passkey/challenge?paymentId=${paymentId}&action=${action}`);
 	const assertion = (await navigator.credentials.get({
 		publicKey: {
 			challenge: fromB64u(challenge),
@@ -116,10 +117,10 @@ async function decideWithPasskey(paymentId: string, memberIndex: number, approve
 	})) as PublicKeyCredential | null;
 	if (!assertion) throw new Error('The passkey did not answer');
 	const r = assertion.response as AuthenticatorAssertionResponse;
-	await api('/passkey/decide', {
+	await api('/passkey/act', {
 		paymentId,
 		memberIndex,
-		approve,
+		action,
 		authenticatorData: b64u(r.authenticatorData),
 		clientDataJSON: b64u(r.clientDataJSON),
 		signature: b64u(r.signature),
@@ -204,8 +205,14 @@ class PrototypeRules implements TreasuryRules {
 	}
 
 	private async decide(paymentId: string, by: Approval, approve: boolean) {
-		if (by.kind === 'passkey') await decideWithPasskey(paymentId, by.memberIndex, approve);
+		if (by.kind === 'passkey') await actWithPasskey(paymentId, by.memberIndex, approve ? 'approve' : 'reject');
 		else await this.act('/prepare/decide', { member: this.me.publicKey.toBase58(), paymentId, approve });
+	}
+
+	async cancelPayment(paymentId: string, by: Approval): Promise<Payment> {
+		if (by.kind === 'passkey') await actWithPasskey(paymentId, by.memberIndex, 'cancel');
+		else await this.act('/prepare/cancel', { member: this.me.publicKey.toBase58(), paymentId });
+		return this.payment(paymentId);
 	}
 
 	async createOrganization(name: string, members: NewMember[]): Promise<Organization> {

@@ -76,6 +76,11 @@ pub const STATUS_READY: u8 = 1;
 pub const STATUS_BLOCKED: u8 = 2;
 pub const STATUS_REJECTED: u8 = 3;
 pub const STATUS_SIGNING: u8 = 4;
+/// Cancelled by an admin or approver after approval, before it was sent.
+pub const STATUS_CANCELLED: u8 = 5;
+
+/// `delay_rule_index` when no time lock applies.
+pub const NO_TIME_LOCK: u8 = 255;
 
 // ── Fee caps: a payment cannot spend more than this on network fees ──
 
@@ -379,6 +384,8 @@ pub mod treasury_rules {
         }
 
         let decision: Decision = evaluate(org, args.chain, &recipient, recipient_len, args.amount);
+        let lock = rules::time_lock(org, args.chain, &recipient, recipient_len, args.amount);
+        let now = Clock::get()?.unix_timestamp;
 
         let index = org.payment_count;
         org.payment_count = index.checked_add(1).ok_or(TreasuryError::Overflow)?;
@@ -394,7 +401,7 @@ pub mod treasury_rules {
         payment.amount = args.amount;
         payment.memo = args.memo;
         payment.proposer = proposer;
-        payment.created_at = Clock::get()?.unix_timestamp;
+        payment.created_at = now;
         payment.eth_chain_id = args.eth_chain_id;
         payment.eth_max_priority_fee_per_gas = args.eth_max_priority_fee_per_gas;
         payment.eth_max_fee_per_gas = args.eth_max_fee_per_gas;
@@ -405,17 +412,33 @@ pub mod treasury_rules {
         payment.approvals_needed = decision.approvals_needed;
         payment.approvals = 0;
         payment.rejections = 0;
+        payment.cancelled_by = NO_TIME_LOCK;
+        match &lock {
+            Some(l) if decision.outcome != rules::OUTCOME_BLOCK => {
+                payment.delay_rule_index = l.rule_index;
+                payment.delay_rule_name = l.rule_name;
+                payment.delay_seconds = l.delay_seconds;
+            }
+            _ => {
+                payment.delay_rule_index = NO_TIME_LOCK;
+                payment.delay_rule_name = [0u8; NAME_LEN];
+                payment.delay_seconds = 0;
+            }
+        }
         payment.status = match decision.outcome {
             rules::OUTCOME_ALLOW => STATUS_READY,
             rules::OUTCOME_NEEDS_APPROVAL => STATUS_NEEDS_APPROVAL,
             _ => STATUS_BLOCKED,
         };
+        if decision.outcome == rules::OUTCOME_ALLOW {
+            mark_ready(payment, now)?;
+        }
         // The request counts as the proposer's approval, when the proposer
         // is someone who can approve.
         if payment.status == STATUS_NEEDS_APPROVAL && can_approve(role) {
             payment.approvals = 1u16 << proposer;
             if 1 >= payment.approvals_needed {
-                payment.status = STATUS_READY;
+                mark_ready(payment, now)?;
             }
         }
 
@@ -431,6 +454,9 @@ pub mod treasury_rules {
             rule_index: payment.rule_index,
             rule_name: payment.rule_name,
             approvals_needed: payment.approvals_needed,
+            delay_seconds: payment.delay_seconds,
+            delay_rule_name: payment.delay_rule_name,
+            release_at: payment.release_at,
         });
         Ok(())
     }
@@ -467,6 +493,37 @@ pub mod treasury_rules {
         record_decision(org, &mut ctx.accounts.payment, payment_key, member_index, approve, true)
     }
 
+    /// Cancel an approved payment before it is sent, for example during its
+    /// time lock. Admins and approvers can cancel, even while frozen.
+    pub fn cancel_with_key(ctx: Context<DecideWithKey>) -> Result<()> {
+        let index = member_index(&ctx.accounts.org, &ctx.accounts.member.key())
+            .ok_or(TreasuryError::UnknownMember)?;
+        let payment_key = ctx.accounts.payment.key();
+        record_cancel(&ctx.accounts.org, &mut ctx.accounts.payment, payment_key, index, false)
+    }
+
+    /// Cancel an approved payment with a passkey: the instruction before this
+    /// one must check the passkey's assertion over the cancel challenge.
+    pub fn cancel_with_passkey(
+        ctx: Context<DecideWithPasskey>,
+        member_index: u8,
+        client_data_json: Vec<u8>,
+    ) -> Result<()> {
+        let org = &ctx.accounts.org;
+        require!(member_index < org.member_count, TreasuryError::UnknownMember);
+        let member = org.members[member_index as usize];
+        require!(member.has_passkey, TreasuryError::PasskeyMismatch);
+        let payment_key = ctx.accounts.payment.key();
+        let challenge = action_challenge(&payment_key, b"cancel:");
+        passkey::verify_passkey(
+            &ctx.accounts.instructions.to_account_info(),
+            &member.passkey,
+            &challenge,
+            &client_data_json,
+        )?;
+        record_cancel(org, &mut ctx.accounts.payment, payment_key, member_index, true)
+    }
+
     /// Issue the ika signature vouchers for a ready payment. Anyone can send
     /// this: every value that matters was fixed when the payment was
     /// checked. The caller supplies only what goes stale: a recent Solana
@@ -479,6 +536,10 @@ pub mod treasury_rules {
         require!(!org.frozen, TreasuryError::Frozen);
         let payment = &mut ctx.accounts.payment;
         require!(payment.status == STATUS_READY, TreasuryError::NotReady);
+        require!(
+            Clock::get()?.unix_timestamp >= payment.release_at,
+            TreasuryError::TimeLocked
+        );
         let wallet = &mut ctx.accounts.wallet;
 
         let mut messages_to_sign: Vec<(Vec<u8>, u16)> = Vec::new();
@@ -678,8 +739,36 @@ fn bump_change(org: &mut Org) {
 
 /// The challenge a passkey signs to approve or reject one payment.
 pub fn decision_challenge(payment: &Pubkey, approve: bool) -> [u8; 32] {
-    let action: &[u8] = if approve { b"approve:" } else { b"reject:" };
+    action_challenge(payment, if approve { b"approve:" } else { b"reject:" })
+}
+
+/// The challenge a passkey signs for one action on one payment.
+pub fn action_challenge(payment: &Pubkey, action: &[u8]) -> [u8; 32] {
     solana_sha256_hasher::hashv(&[CHALLENGE_DOMAIN, action, payment.as_ref()]).to_bytes()
+}
+
+/// Fully approved: start the time lock, if any.
+fn mark_ready(payment: &mut Payment, now: i64) -> Result<()> {
+    payment.status = STATUS_READY;
+    payment.release_at = now
+        .checked_add(payment.delay_seconds as i64)
+        .ok_or(TreasuryError::Overflow)?;
+    Ok(())
+}
+
+fn record_cancel(org: &Org, payment: &mut Payment, payment_key: Pubkey, member_index: u8, via_passkey: bool) -> Result<()> {
+    require!(payment.status == STATUS_READY, TreasuryError::NotCancellable);
+    let role = org.members[member_index as usize].role;
+    require!(can_approve(role), TreasuryError::NotAllowedForRole);
+    payment.status = STATUS_CANCELLED;
+    payment.cancelled_by = member_index;
+    emit!(PaymentCancelled {
+        org: payment.org,
+        payment: payment_key,
+        by_member: member_index,
+        via_passkey,
+    });
+    Ok(())
 }
 
 fn record_decision(
@@ -705,7 +794,7 @@ fn record_decision(
     if approve {
         payment.approvals |= bit;
         if payment.approvals.count_ones() >= payment.approvals_needed as u32 {
-            payment.status = STATUS_READY;
+            mark_ready(payment, Clock::get()?.unix_timestamp)?;
         }
     } else {
         payment.rejections |= bit;
@@ -726,6 +815,7 @@ fn record_decision(
         approvals: payment.approvals.count_ones() as u8,
         approvals_needed: payment.approvals_needed,
         status: payment.status,
+        release_at: payment.release_at,
     });
     Ok(())
 }
@@ -925,10 +1015,12 @@ pub struct Rule {
     /// Which chains the rule covers: bit 0 Solana, bit 1 Ethereum, bit 2
     /// Bitcoin.
     pub chains: u8,
-    /// 0 = allow, 1 = needs approval, 2 = block.
+    /// 0 = allow, 1 = needs approval, 2 = block, 3 = time lock.
     pub outcome: u8,
     /// For "needs approval": how many approvals.
     pub approvals: u8,
+    /// For "time lock": how long a payment waits after its last approval.
+    pub delay_seconds: u32,
     /// For "amount above": the limit per chain, in lamports, wei and
     /// satoshis.
     pub limits: [u128; 3],
@@ -1041,6 +1133,14 @@ pub struct Payment {
     pub btc_inputs: [BtcInputArg; MAX_BTC_INPUTS],
     pub solana_blockhash: [u8; 32],
     pub voucher_count: u8,
+    /// The time lock that applies, if any (255 when none).
+    pub delay_rule_index: u8,
+    pub delay_rule_name: [u8; NAME_LEN],
+    pub delay_seconds: u32,
+    /// When the payment may be sent: set when it is fully approved. 0 before.
+    pub release_at: i64,
+    /// Who cancelled it, when cancelled.
+    pub cancelled_by: u8,
 }
 
 // ── Events: the history ──
@@ -1115,6 +1215,10 @@ pub struct PaymentProposed {
     pub rule_index: u8,
     pub rule_name: [u8; NAME_LEN],
     pub approvals_needed: u8,
+    pub delay_seconds: u32,
+    pub delay_rule_name: [u8; NAME_LEN],
+    /// When it may be sent, if it was allowed at once; else 0.
+    pub release_at: i64,
 }
 
 #[event]
@@ -1127,6 +1231,16 @@ pub struct PaymentDecided {
     pub approvals: u8,
     pub approvals_needed: u8,
     pub status: u8,
+    /// When it may be sent, once fully approved; else 0.
+    pub release_at: i64,
+}
+
+#[event]
+pub struct PaymentCancelled {
+    pub org: Pubkey,
+    pub payment: Pubkey,
+    pub by_member: u8,
+    pub via_passkey: bool,
 }
 
 #[event]
@@ -1200,4 +1314,8 @@ pub enum TreasuryError {
     ChallengeMismatch,
     #[msg("Arithmetic overflow")]
     Overflow,
+    #[msg("The payment's time lock has not ended")]
+    TimeLocked,
+    #[msg("Only an approved payment that has not been sent can be cancelled")]
+    NotCancellable,
 }

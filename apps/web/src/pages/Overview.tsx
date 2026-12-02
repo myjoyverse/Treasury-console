@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useConsole } from '../App.tsx';
 import { approxUsd, usePrices } from '../prices.ts';
 import { importConsoleKey, rules } from '../rules.ts';
-import { chainName, ErrorNote, Link, money, PageHead, payee, StatusWord, useAction, usePoll } from '../ui.tsx';
+import { chainName, ErrorNote, Link, money, navigate, PageHead, payee, SendsAt, StatusWord, useAction, usePoll } from '../ui.tsx';
 
 const FAUCETS = {
 	solana: 'https://faucet.solana.com',
@@ -19,6 +19,7 @@ export function Overview() {
 	const prices = usePrices();
 	const freeze = useAction();
 	const waiting = (payments.data ?? []).filter((p) => p.status === 'needs-approval');
+	const timed = (payments.data ?? []).filter((p) => p.status === 'waiting');
 	const canFreeze = me?.role === 'admin' || (me?.role === 'approver' && !org.frozen);
 	const [copied, setCopied] = useState<string | null>(null);
 
@@ -124,6 +125,27 @@ export function Overview() {
 					</table>
 				)}
 			</section>
+
+			{timed.length > 0 && (
+				<section className="section">
+					<h2 style={{ marginBottom: '0.5rem' }}>Approved, waiting to send</h2>
+					<p className="muted" style={{ marginBottom: '1rem' }}>
+						These payments are in their waiting period. Open one to cancel it.
+					</p>
+					<table>
+						<tbody>
+							{timed.map((p) => (
+								<tr key={p.id} className="clickable" onClick={() => navigate(`/payments/${p.id}`)}>
+									<td>#{p.number}</td>
+									<td>{payee(p)}</td>
+									<td className="num">{money(p.chain, p.amount)}</td>
+									<td className="small muted">{p.releaseAt && <SendsAt at={p.releaseAt} />}</td>
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</section>
+			)}
 		</>
 	);
 }

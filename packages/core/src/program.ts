@@ -39,7 +39,9 @@ const KIND_AMOUNT_ABOVE = 0;
 const KIND_RECIPIENT_NOT_APPROVED = 1;
 const OUTCOME_CODE: Record<Outcome, number> = { allow: 0, 'needs-approval': 1, block: 2 };
 const OUTCOME_BY_CODE: Outcome[] = ['allow', 'needs-approval', 'block'];
-const STATUS_BY_CODE: PaymentStatus[] = ['needs-approval', 'ready', 'blocked', 'rejected', 'signing'];
+const OUTCOME_TIME_LOCK = 3;
+const STATUS_BY_CODE: PaymentStatus[] = ['needs-approval', 'ready', 'blocked', 'rejected', 'signing', 'cancelled'];
+const NO_TIME_LOCK = 255;
 export const NO_RULE = 255;
 export const FROZEN_RULE = 254;
 
@@ -137,7 +139,12 @@ function limitsFromBase(mask: number, limits: BN[]): Partial<Record<Chain, strin
 }
 
 export function ruleToProgram(rule: RuleTemplate) {
-	const base = { name: textToBytes32(rule.name), approvals: 0, limits: [new BN(0), new BN(0), new BN(0)] };
+	const base = {
+		name: textToBytes32(rule.name),
+		approvals: 0,
+		delay_seconds: 0,
+		limits: [new BN(0), new BN(0), new BN(0)],
+	};
 	switch (rule.template) {
 		case 'approved-recipients-only':
 			return {
@@ -163,6 +170,15 @@ export function ruleToProgram(rule: RuleTemplate) {
 				approvals: rule.approvals,
 				limits: limitsToBase(rule.thresholds),
 			};
+		case 'time-lock':
+			return {
+				...base,
+				kind: KIND_AMOUNT_ABOVE,
+				chains: chainMask(Object.keys(rule.thresholds) as Chain[]),
+				outcome: OUTCOME_TIME_LOCK,
+				delay_seconds: rule.delaySeconds,
+				limits: limitsToBase(rule.thresholds),
+			};
 	}
 }
 
@@ -173,6 +189,9 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 	const name = bytes32ToText(r.name);
 	if (r.kind === KIND_RECIPIENT_NOT_APPROVED) {
 		return { template: 'approved-recipients-only', name, chains: chainsOf(r.chains) };
+	}
+	if (r.outcome === OUTCOME_TIME_LOCK) {
+		return { template: 'time-lock', name, thresholds: limitsFromBase(r.chains, r.limits), delaySeconds: r.delay_seconds };
 	}
 	if (r.outcome === OUTCOME_CODE['needs-approval']) {
 		return {
@@ -207,31 +226,41 @@ function recipientFromProgram(r: Decoded): ApprovedRecipient {
  */
 export function previewDecision(org: Organization, chain: Chain, to: string, amount: bigint): RuleDecision {
 	if (org.frozen) {
-		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0 };
+		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0, timeLock: null };
 	}
 	const toBytes = addressToBytes(chain, to);
 	const sameBytes = (r: ApprovedRecipient) => {
 		const b = addressToBytes(r.chain, r.address);
 		return b.length === toBytes.length && b.every((x, i) => x === toBytes[i]);
 	};
-	for (const [i, rule] of org.rules.entries()) {
+	const matches = (rule: RuleTemplate) => {
 		const p = ruleToProgram(rule);
-		if (!(p.chains & (1 << CHAIN_INDEX[chain]))) continue;
-		const matched =
-			p.kind === KIND_RECIPIENT_NOT_APPROVED
-				? !org.recipients.some((r) => r.chain === chain && sameBytes(r))
-				: amount > BigInt(p.limits[CHAIN_INDEX[chain]].toString());
-		if (matched) {
-			const outcome = OUTCOME_BY_CODE[p.outcome];
-			return {
-				outcome,
-				ruleName: rule.name,
-				ruleIndex: i,
-				approvalsNeeded: outcome === 'needs-approval' ? p.approvals : 0,
-			};
+		if (!(p.chains & (1 << CHAIN_INDEX[chain]))) return false;
+		return p.kind === KIND_RECIPIENT_NOT_APPROVED
+			? !org.recipients.some((r) => r.chain === chain && sameBytes(r))
+			: amount > BigInt(p.limits[CHAIN_INDEX[chain]].toString());
+	};
+	// Every matching time lock applies; the longest wins.
+	let timeLock: RuleDecision['timeLock'] = null;
+	for (const rule of org.rules) {
+		if (rule.template === 'time-lock' && matches(rule) && (!timeLock || rule.delaySeconds > timeLock.seconds)) {
+			timeLock = { seconds: rule.delaySeconds, ruleName: rule.name };
 		}
 	}
-	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0 };
+	// Otherwise the first matching rule decides.
+	for (const [i, rule] of org.rules.entries()) {
+		if (rule.template === 'time-lock' || !matches(rule)) continue;
+		const p = ruleToProgram(rule);
+		const outcome = OUTCOME_BY_CODE[p.outcome];
+		return {
+			outcome,
+			ruleName: rule.name,
+			ruleIndex: i,
+			approvalsNeeded: outcome === 'needs-approval' ? p.approvals : 0,
+			timeLock: outcome === 'block' ? null : timeLock,
+		};
+	}
+	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0, timeLock };
 }
 
 // ── Accounts ──
@@ -289,7 +318,9 @@ function decisionFrom(p: Decoded): RuleDecision {
 	const ruleIndex = p.rule_index >= FROZEN_RULE ? null : p.rule_index;
 	const outcome: Outcome =
 		p.status === 2 ? 'block' : p.approvals_needed > 0 ? 'needs-approval' : 'allow';
-	return { outcome, ruleName: bytes32ToText(p.rule_name), ruleIndex, approvalsNeeded: p.approvals_needed };
+	const timeLock =
+		p.delay_rule_index === NO_TIME_LOCK ? null : { seconds: p.delay_seconds, ruleName: bytes32ToText(p.delay_rule_name) };
+	return { outcome, ruleName: bytes32ToText(p.rule_name), ruleIndex, approvalsNeeded: p.approvals_needed, timeLock };
 }
 
 function bitsToNames(bits: number, members: Member[]): string[] {
@@ -300,6 +331,8 @@ export function paymentFromProgram(address: PublicKey, p: Decoded, org: Organiza
 	const chain = CHAIN_BY_INDEX[p.chain];
 	const to = bytesToAddress(chain, Uint8Array.from(p.recipient.slice(0, p.recipient_len)));
 	const listed = org.recipients.find((r) => r.chain === chain && r.address.toLowerCase() === to.toLowerCase());
+	const status = STATUS_BY_CODE[p.status];
+	const releaseAt = Number(p.release_at.toString()) > 0 ? Number(p.release_at.toString()) * 1000 : null;
 	return {
 		id: address.toBase58(),
 		number: Number(p.index.toString()) + 1,
@@ -308,12 +341,14 @@ export function paymentFromProgram(address: PublicKey, p: Decoded, org: Organiza
 		toName: listed?.name ?? null,
 		amount: fromBaseUnits(chain, BigInt(p.amount.toString())),
 		memo: bytes32ToText(p.memo),
-		status: STATUS_BY_CODE[p.status],
+		status: status === 'ready' && releaseAt !== null && releaseAt > Date.now() ? 'waiting' : status,
 		decision: decisionFrom(p),
 		requestedBy: org.members[p.proposer]?.name ?? `Member ${p.proposer + 1}`,
 		approvedBy: bitsToNames(p.approvals, org.members),
 		rejectedBy: bitsToNames(p.rejections, org.members),
 		createdAt: Number(p.created_at.toString()) * 1000,
+		releaseAt,
+		cancelledBy: status === 'cancelled' ? (org.members[p.cancelled_by]?.name ?? null) : null,
 		txid: null,
 		explorerUrl: null,
 		error: null,
@@ -461,6 +496,17 @@ export const ix = {
 			[r(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
 		);
 	},
+	cancelWithKey(programId: PublicKey, org: PublicKey, payment: PublicKey, member: PublicKey) {
+		return instruction(programId, 'cancel_with_key', {}, [r(org), w(payment), r(member, true)]);
+	},
+	cancelWithPasskey(programId: PublicKey, org: PublicKey, payment: PublicKey, memberIndex: number, clientDataJson: Uint8Array) {
+		return instruction(
+			programId,
+			'cancel_with_passkey',
+			{ member_index: memberIndex, client_data_json: Buffer.from(clientDataJson) },
+			[r(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
+		);
+	},
 	executePayment(
 		programId: PublicKey,
 		a: {
@@ -514,9 +560,16 @@ export const ix = {
 
 /** The challenge a member's passkey signs to approve or reject a payment. */
 export async function decisionChallenge(payment: PublicKey, approve: boolean): Promise<Uint8Array> {
+	return actionChallenge(payment, approve ? 'approve' : 'reject');
+}
+
+export type PaymentAction = 'approve' | 'reject' | 'cancel';
+
+/** The challenge a member's passkey signs for one action on one payment. */
+export async function actionChallenge(payment: PublicKey, action: PaymentAction): Promise<Uint8Array> {
 	const parts = [
 		new TextEncoder().encode('treasury-console:v1:'),
-		new TextEncoder().encode(approve ? 'approve:' : 'reject:'),
+		new TextEncoder().encode(`${action}:`),
 		payment.toBytes(),
 	];
 	const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -625,6 +678,10 @@ export function eventToHistory(
 			const chain = CHAIN_BY_INDEX[d.chain];
 			const amount = `${fromBaseUnits(chain, BigInt(d.amount.toString()))} ${SYMBOL[chain]}`;
 			const rule = bytes32ToText(d.rule_name);
+			const wait =
+				d.status !== 2 && d.delay_seconds > 0
+					? `; then waits ${formatDuration(d.delay_seconds)} under "${bytes32ToText(d.delay_rule_name)}"`
+					: '';
 			const outcome =
 				d.status === 2
 					? `blocked by "${rule}"`
@@ -637,7 +694,7 @@ export function eventToHistory(
 				...base,
 				paymentId: d.payment.toBase58(),
 				kind: 'payment',
-				text: `Payment #${Number(d.index.toString()) + 1} of ${amount} requested, ${outcome}`,
+				text: `Payment #${Number(d.index.toString()) + 1} of ${amount} requested, ${outcome}${wait}`,
 				by: who(d.by_member),
 			};
 		}
@@ -647,6 +704,14 @@ export function eventToHistory(
 				paymentId: d.payment.toBase58(),
 				kind: 'decision',
 				text: `${d.approve ? 'Approved' : 'Rejected'}${d.via_passkey ? ' with a passkey' : ''} (${d.approvals} of ${d.approvals_needed} approvals)`,
+				by: who(d.by_member),
+			};
+		case 'PaymentCancelled':
+			return {
+				...base,
+				paymentId: d.payment.toBase58(),
+				kind: 'cancel',
+				text: `Cancelled${d.via_passkey ? ' with a passkey' : ''}; it will not be sent`,
 				by: who(d.by_member),
 			};
 		case 'PaymentSigning':
@@ -660,6 +725,23 @@ export function eventToHistory(
 		default:
 			return null;
 	}
+}
+
+/** "1 hour", "90 minutes", "2 days": a wait in plain words. */
+export function formatDuration(seconds: number): string {
+	const units: [number, string][] = [
+		[86400, 'day'],
+		[3600, 'hour'],
+		[60, 'minute'],
+	];
+	for (const [size, word] of units) {
+		if (seconds >= size && seconds % size === 0) {
+			const n = seconds / size;
+			return `${n} ${word}${n === 1 ? '' : 's'}`;
+		}
+	}
+	const minutes = Math.round(seconds / 60);
+	return `${minutes} minute${minutes === 1 ? '' : 's'}`;
 }
 
 export { hash160 };

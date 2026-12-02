@@ -131,11 +131,28 @@ it, and what to do next.
 The History page lists every rule, change, approval and payment, newest first,
 read from the public record the rules program writes.
 
+### Time lock
+
+A fourth rule, **Wait before sending large payments**, makes payments over an
+amount wait, for example 24 hours, before they are sent. For a quick try, set
+it to 1 minute over 0.005 SOL.
+
+- The wait starts once the payment is fully approved. A payment that also
+  needs a second approval waits for that first.
+- Time locks apply on top of the other rules, wherever they are in the list.
+  If two apply, the longer wait counts.
+- During the wait, the payment shows when it will be sent. Any admin or
+  approver can cancel it: in the console on the payment's page, or on their
+  phone under "Approved, waiting to send". A cancelled payment is never sent.
+- The rules program itself refuses to release the payment for signing before
+  the wait is over.
+
 ### Freeze
 
 On the Overview, **Freeze all payments** stops every outgoing payment at once,
-including ones already approved. Admins and approvers can freeze; only admins
-can unfreeze.
+including ones already approved or past their wait. While frozen, nobody can
+approve, but anyone who can approve can still cancel. Admins and approvers can
+freeze; only admins can unfreeze.
 
 ## When the ika pre-alpha is reset
 
@@ -146,17 +163,28 @@ program address, put it in `.env` as `IKA_PROGRAM_ID` first.
 
 To start over on purpose: `npm run setup -- --fresh`.
 
+## Updating to a new version
+
+After `git pull`, run `npm install` and `npm run setup`. Setup rebuilds and
+upgrades the rules program. If the new version stores the organization
+differently (the time lock did), setup says so, makes new wallets, and the
+console asks you to create the organization again. Test coins in the old
+wallets stay there and the new console cannot reach them, so before updating,
+pay out any you want to keep. Setup puts fresh devnet SOL in the new Solana
+wallet.
+
 ## Tests
 
 ```sh
-npm run test:program   # the rules program: 19 offline tests, including one per rule flow
+npm run test:program   # the rules program: 25 offline tests, including one per rule flow and the time lock
 npm test               # shared code: the exact bytes each network signs
 npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
 ```
 
-The devnet test creates an organization (or reuses it), sets the three rules,
-sends an allowed payment, approves a held one with a simulated passkey, and
-checks a blocked one and the history. It uses Solana only, because Ethereum and
+The devnet test creates an organization (or reuses it), sets the rules with a
+1-minute time lock, sends an allowed payment, approves a held one with a
+simulated passkey and checks it waits out the lock before it is sent, cancels
+one during its wait, and checks a blocked one and the history. It uses Solana only, because Ethereum and
 Bitcoin need faucet coins first.
 
 ## How it fits together

@@ -4,7 +4,21 @@ import { useEffect, useState } from 'react';
 import { useConsole } from '../App.tsx';
 import { approxUsd, usePrices } from '../prices.ts';
 import { rules } from '../rules.ts';
-import { chainName, ErrorNote, Link, money, navigate, PageHead, payee, StatusWord, useAction, usePoll, when } from '../ui.tsx';
+import {
+	chainName,
+	duration,
+	ErrorNote,
+	Link,
+	money,
+	navigate,
+	PageHead,
+	payee,
+	SendsAt,
+	StatusWord,
+	useAction,
+	usePoll,
+	when,
+} from '../ui.tsx';
 
 export function Payments() {
 	const id = location.pathname.split('/')[2];
@@ -49,6 +63,8 @@ export function Payments() {
 									<td>
 										<StatusWord status={p.status} />
 										{p.status === 'blocked' && <div className="small muted">by "{p.decision.ruleName}"</div>}
+										{p.status === 'waiting' && p.releaseAt && <div className="small muted">until {when(p.releaseAt)}</div>}
+										{p.status === 'cancelled' && p.cancelledBy && <div className="small muted">by {p.cancelledBy}</div>}
 									</td>
 									<td className="small muted">
 										{when(p.createdAt)} by {p.requestedBy}
@@ -158,6 +174,11 @@ function NewPayment({ onSent }: { onSent: () => Promise<void> }) {
 						{preview.ruleIndex === null ? 'No rule applies to this payment.' : `Rule: "${preview.ruleName}"`}
 						{preview.outcome === 'needs-approval' && ` (${preview.approvalsNeeded} approvals; yours counts as one)`}
 					</div>
+					{preview.timeLock && (
+						<div className="small">
+							Then it waits {duration(preview.timeLock.seconds)} before sending ("{preview.timeLock.ruleName}").
+						</div>
+					)}
 				</div>
 			)}
 
@@ -176,6 +197,7 @@ function PaymentDetail({ payment: p, reload }: { payment: Payment; reload: () =>
 	const { org, me } = useConsole();
 	const prices = usePrices();
 	const act = useAction();
+	const canCancel = me && me.role !== 'auditor' && (p.status === 'waiting' || (p.status === 'ready' && org.frozen));
 	const canDecide =
 		me &&
 		me.role !== 'auditor' &&
@@ -203,6 +225,14 @@ function PaymentDetail({ payment: p, reload }: { payment: Payment; reload: () =>
 						{(p.status === 'ready' || p.status === 'signing') && (
 							<span className="muted">{org.frozen ? 'Waiting: payments are frozen.' : 'Being signed and sent. This takes about a minute.'}</span>
 						)}
+						{p.status === 'waiting' && p.releaseAt && (
+							<span className="muted">
+								<SendsAt at={p.releaseAt} />
+								{p.decision.timeLock && `, under "${p.decision.timeLock.ruleName}"`}
+								{org.frozen && '. Payments are frozen, so it waits longer.'}
+							</span>
+						)}
+						{p.status === 'cancelled' && <span className="muted">Cancelled by {p.cancelledBy ?? 'a member'}. It will not be sent.</span>}
 					</div>
 					<div className="sheet receipt" style={{ maxWidth: '40rem' }}>
 						<div className="amount">
@@ -215,6 +245,24 @@ function PaymentDetail({ payment: p, reload }: { payment: Payment; reload: () =>
 						<p className="muted" style={{ maxWidth: '40rem' }}>
 							Approvers approve from their phone with a passkey. You can also approve or reject here if you have not yet.
 						</p>
+					)}
+					{p.status === 'needs-approval' && p.decision.timeLock && (
+						<p className="muted" style={{ maxWidth: '40rem' }}>
+							Once approved, it waits {duration(p.decision.timeLock.seconds)} before it is sent ("{p.decision.timeLock.ruleName}").
+						</p>
+					)}
+					{canCancel && (
+						<div className="notice row" style={{ maxWidth: '40rem', justifyContent: 'space-between' }}>
+							<span>Something wrong with this payment? Cancel it before it is sent.</span>
+							<button
+								type="button"
+								className="danger"
+								disabled={act.busy}
+								onClick={() => void act.run(async () => (await rules.cancelPayment(p.id, { kind: 'console' }), await reload()))}
+							>
+								{act.busy ? 'Cancelling…' : 'Cancel payment'}
+							</button>
+						</div>
 					)}
 					{canDecide && (
 						<div className="row">

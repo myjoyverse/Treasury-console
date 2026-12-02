@@ -46,6 +46,8 @@ export interface TreasuryRules {
 	submitPayment(draft: PaymentDraft): Promise<Payment>;
 	approvePayment(paymentId: string, by: Approval): Promise<Payment>;
 	rejectPayment(paymentId: string, by: Approval): Promise<Payment>;
+	/** Stop an approved payment before it is sent, such as during its time lock. */
+	cancelPayment(paymentId: string, by: Approval): Promise<Payment>;
 
 	// ── Setting up ──
 	createOrganization(name: string, members: NewMember[]): Promise<Organization>;

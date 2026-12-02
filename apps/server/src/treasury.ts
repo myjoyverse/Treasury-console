@@ -412,11 +412,14 @@ export class Treasury {
 		return { ...prepared, paymentId: payment.toBase58() };
 	}
 
-	/** A passkey approval or rejection, sent by the phone. Only the backend's fee payer signs. */
-	async decideWithPasskey(a: {
+	/**
+	 * A passkey approval, rejection or cancellation, sent by the phone. Only
+	 * the backend's fee payer signs; the rules program checks the passkey.
+	 */
+	async actWithPasskey(a: {
 		paymentId: string;
 		memberIndex: number;
-		approve: boolean;
+		action: P.PaymentAction;
 		authenticatorData: Uint8Array;
 		clientDataJson: Uint8Array;
 		signature: Uint8Array;
@@ -425,9 +428,12 @@ export class Treasury {
 		const member = org.members[a.memberIndex];
 		if (!member?.has_passkey) throw new Error('This member has no passkey yet');
 		const clientDataHash = new Uint8Array(await crypto.subtle.digest('SHA-256', Uint8Array.from(a.clientDataJson)));
+		const payment = new PublicKey(a.paymentId);
 		const instructions = [
 			P.secp256r1Instruction(Uint8Array.from(member.passkey), a.signature, a.authenticatorData, clientDataHash),
-			P.ix.decideWithPasskey(this.programId, address, new PublicKey(a.paymentId), a.memberIndex, a.approve, a.clientDataJson),
+			a.action === 'cancel'
+				? P.ix.cancelWithPasskey(this.programId, address, payment, a.memberIndex, a.clientDataJson)
+				: P.ix.decideWithPasskey(this.programId, address, payment, a.memberIndex, a.action === 'approve', a.clientDataJson),
 		];
 		const signature = await send(this.connection, this.feePayer, instructions);
 		void this.runExecutor();
@@ -449,12 +455,18 @@ export class Treasury {
 				if (record?.txid || (record && record.attempts >= 3)) continue;
 				const status = payment.status as number;
 				if (status !== 1 && status !== 4) continue; // ready or signing
+				// Approved payments wait while frozen, and until their time lock ends.
+				if (status === 1 && raw.org.frozen) continue;
+				if (status === 1 && Number(payment.release_at.toString()) * 1000 > Date.now()) continue;
 				try {
 					const txid = await this.carryOut(raw.address, address, raw.org.frozen);
 					sent[id] = { txid, error: null, attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
 				} catch (err) {
+					const message = (err as Error).message;
+					// The network's clock can trail ours by a few seconds: try again next round.
+					if (message.includes('TimeLocked')) continue;
 					console.error(`payment ${id}:`, err);
-					sent[id] = { txid: null, error: (err as Error).message.split('\n')[0], attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
+					sent[id] = { txid: null, error: message.split('\n')[0], attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
 				}
 				writeJson(paths.sent, sent);
 			}

@@ -52,8 +52,8 @@ const supplier = Keypair.generate();
 const approverPasskey = p256.utils.randomSecretKey();
 
 /** What the phone does: sign a WebAuthn assertion over the payment's challenge. */
-async function passkeyDecision(paymentId: string, memberIndex: number, approve: boolean) {
-	const { challenge } = await api<{ challenge: string }>(`/passkey/challenge?paymentId=${paymentId}&approve=${approve}`);
+async function passkeyAct(paymentId: string, memberIndex: number, action: 'approve' | 'reject' | 'cancel') {
+	const { challenge } = await api<{ challenge: string }>(`/passkey/challenge?paymentId=${paymentId}&action=${action}`);
 	const clientDataJSON = new TextEncoder().encode(
 		JSON.stringify({ type: 'webauthn.get', challenge, origin: 'https://example.test', crossOrigin: false }),
 	);
@@ -62,10 +62,10 @@ async function passkeyDecision(paymentId: string, memberIndex: number, approve: 
 	const signed = Uint8Array.from([...authenticatorData, ...sha256(clientDataJSON)]);
 	const der = p256.sign(signed, approverPasskey, { format: 'der', lowS: false });
 	const b = (x: Uint8Array) => Buffer.from(x).toString('base64url');
-	return api('/passkey/decide', {
+	return api('/passkey/act', {
 		paymentId,
 		memberIndex,
-		approve,
+		action,
 		authenticatorData: b(authenticatorData),
 		clientDataJSON: b(clientDataJSON),
 		signature: b(der),
@@ -90,6 +90,12 @@ const RULES: RuleTemplate[] = [
 		name: 'Two approvals above 0.01 SOL',
 		thresholds: { solana: '0.01', ethereum: '0.01', bitcoin: '0.0001' },
 		approvals: 2,
+	},
+	{
+		template: 'time-lock',
+		name: 'Wait a minute above 0.005 SOL',
+		thresholds: { solana: '0.005', ethereum: '0.005', bitcoin: '0.00005' },
+		delaySeconds: 60,
 	},
 ];
 
@@ -164,10 +170,35 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		expect(p.decision.ruleName).toBe('Two approvals above 0.01 SOL');
 		expect(p.approvedBy).toEqual(['Alex (finance lead)']);
 
-		await passkeyDecision(id, 1, true);
+		expect(p.decision.timeLock).toEqual({ seconds: 60, ruleName: 'Wait a minute above 0.005 SOL' });
+		expect(p.releaseAt).toBeNull();
+
+		await passkeyAct(id, 1, 'approve');
+		p = await waitFor(id, () => true);
+		expect(p.status).toBe('waiting');
+		expect(p.releaseAt! - Date.now()).toBeGreaterThan(40_000);
+		const releaseAt = p.releaseAt!;
+
 		p = await waitFor(id, (x) => x.status === 'sent' || x.status === 'failed');
 		expect(p.error).toBeNull();
 		expect(p.status).toBe('sent');
+		expect(Date.now()).toBeGreaterThanOrEqual(releaseAt);
+		expect(await connection.getBalance(supplier.publicKey)).toBe(0.022 * LAMPORTS_PER_SOL);
+	});
+
+	it('lets an approver cancel a payment during its wait, with a passkey', async () => {
+		// 0.006 SOL: allowed at once, but over the 0.005 SOL time lock.
+		const id = await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.006', memo: 'Cancel me' });
+		let p = await waitFor(id, () => true);
+		expect(p.status).toBe('waiting');
+		await passkeyAct(id, 1, 'cancel');
+		p = await waitFor(id, () => true);
+		expect(p.status).toBe('cancelled');
+		expect(p.cancelledBy).toBe('Sam (controller)');
+		// Still not sent after the wait would have ended.
+		await new Promise((r) => setTimeout(r, Math.max(0, (p.releaseAt ?? 0) - Date.now()) + 20_000));
+		p = await waitFor(id, () => true);
+		expect(p.status).toBe('cancelled');
 		expect(await connection.getBalance(supplier.publicKey)).toBe(0.022 * LAMPORTS_PER_SOL);
 	});
 
@@ -186,7 +217,7 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 	it('shows every rule, change and approval in the history', async () => {
 		const history = await api<HistoryEntry[]>('/history');
 		const kinds = new Set(history.map((h) => h.kind));
-		for (const k of ['rules', 'recipients', 'passkey', 'payment', 'decision', 'sent']) expect(kinds).toContain(k);
+		for (const k of ['rules', 'recipients', 'passkey', 'payment', 'decision', 'cancel', 'sent']) expect(kinds).toContain(k);
 		for (const h of history) expect(h.text).not.toMatch(/undefined|null|\[object/);
 	});
 });

@@ -18,7 +18,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { homedir } from 'node:os';
 import { delimiter, resolve } from 'node:path';
 
-import { bitcoin as btc, ethereum as eth, solana as sol } from '@treasury/core';
+import { bitcoin as btc, ethereum as eth, program as P, solana as sol } from '@treasury/core';
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from '@solana/web3.js';
 
 import {
@@ -156,16 +156,39 @@ let deployment: Deployment = previous ?? {
 deployment.programId = programId.toBase58();
 deployment.programHash = programHash;
 
-const forget = (why: string) => {
+async function orgStillReadable(orgKey: string): Promise<boolean> {
+	const info = await connection.getAccountInfo(P.orgAddress(programId, new PublicKey(orgKey)));
+	if (!info) return false;
+	try {
+		P.decodeOrg(info.data);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Start the wallets and organization over. After an ika reset, also register again. */
+const forget = (why: string, ikaReset = false) => {
 	console.log(`  ${why} Starting the wallets and organization over.`);
-	deployment = { ...deployment, ikaProgramId: e.ikaProgramId.toBase58(), ika: { registered: [], deposit: false }, dwallets: {}, orgKey: null };
+	deployment = {
+		...deployment,
+		ikaProgramId: e.ikaProgramId.toBase58(),
+		ika: ikaReset ? { registered: [], deposit: false } : deployment.ika,
+		dwallets: {},
+		orgKey: null,
+	};
 };
 if (fresh) forget('--fresh:');
-else if (deployment.ikaProgramId !== e.ikaProgramId.toBase58()) forget('The ika program address changed.');
+else if (deployment.ikaProgramId !== e.ikaProgramId.toBase58()) forget('The ika program address changed.', true);
+else if (deployment.orgKey && !(await orgStillReadable(deployment.orgKey))) {
+	// The organization was stored by an older version of the rules program.
+	// Its wallets now belong to the program, so new wallets go with a new one.
+	forget('The organization was made by an older version of the rules program.');
+}
 else {
 	for (const info of Object.values(deployment.dwallets)) {
 		if (info && !(await connection.getAccountInfo(new PublicKey(info.address)))) {
-			forget('A saved wallet is gone from the ika network (the pre-alpha was probably reset).');
+			forget('A saved wallet is gone from the ika network (the pre-alpha was probably reset).', true);
 			break;
 		}
 	}

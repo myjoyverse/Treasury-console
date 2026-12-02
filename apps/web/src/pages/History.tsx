@@ -8,7 +8,7 @@ const FILTERS: { label: string; kinds: HistoryKind[] | null }[] = [
 	{ label: 'Everything', kinds: null },
 	{ label: 'Rule and people changes', kinds: ['organization', 'member', 'passkey', 'rules', 'recipients', 'freeze', 'wallet'] },
 	{ label: 'Payments', kinds: ['payment', 'signing', 'sent'] },
-	{ label: 'Approvals', kinds: ['decision'] },
+	{ label: 'Approvals and cancellations', kinds: ['decision', 'cancel'] },
 ];
 
 export function History() {

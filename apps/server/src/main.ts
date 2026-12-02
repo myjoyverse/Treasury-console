@@ -159,6 +159,14 @@ app.post(
 	}),
 );
 app.post(
+	'/api/prepare/cancel',
+	route((req) => {
+		const member = key(req.body.member, 'member key');
+		const payment = key(req.body.paymentId, 'payment');
+		return treasury.prepareAdmin(member, (org) => P.ix.cancelWithKey(treasury.programId, org, payment, member));
+	}),
+);
+app.post(
 	'/api/submit',
 	route(async (req) => {
 		const signature = await treasury.submit(String(req.body.id), String(req.body.transaction));
@@ -204,21 +212,27 @@ app.get(
 	'/api/passkey/pending',
 	route(async () => readJson<PendingPasskey[]>(paths.passkeys, []).map(({ publicKey: _, ...rest }) => rest)),
 );
-/** The bytes a passkey signs to approve or reject one payment. */
+const ACTIONS: P.PaymentAction[] = ['approve', 'reject', 'cancel'];
+const action = (v: unknown): P.PaymentAction => {
+	if (!ACTIONS.includes(v as P.PaymentAction)) throw new HttpError(400, 'Unknown action');
+	return v as P.PaymentAction;
+};
+
+/** The bytes a passkey signs to approve, reject or cancel one payment. */
 app.get(
 	'/api/passkey/challenge',
 	route(async (req) => {
-		const challenge = await P.decisionChallenge(key(req.query.paymentId, 'payment'), req.query.approve === 'true');
+		const challenge = await P.actionChallenge(key(req.query.paymentId, 'payment'), action(req.query.action));
 		return { challenge: Buffer.from(challenge).toString('base64url') };
 	}),
 );
 app.post(
-	'/api/passkey/decide',
+	'/api/passkey/act',
 	route(async (req) => {
-		const signature = await treasury.decideWithPasskey({
+		const signature = await treasury.actWithPasskey({
 			paymentId: key(req.body.paymentId, 'payment').toBase58(),
 			memberIndex: Number(req.body.memberIndex),
-			approve: Boolean(req.body.approve),
+			action: action(req.body.action),
 			authenticatorData: b64u(req.body.authenticatorData, 'authenticator data'),
 			clientDataJson: b64u(req.body.clientDataJSON, 'client data'),
 			signature: passkey.compactLowS(b64u(req.body.signature, 'signature')),
@@ -249,6 +263,8 @@ function plainError(message: string): string {
 		InsufficientFunds: 'The wallet does not hold enough for this payment and its fee.',
 		ChallengeMismatch: 'The passkey approval was for a different payment or action.',
 		PasskeyMismatch: 'That passkey does not belong to this member.',
+		TimeLocked: 'This payment is still in its waiting period.',
+		NotCancellable: 'Only an approved payment that has not been sent yet can be cancelled.',
 	};
 	for (const [code, text] of Object.entries(known)) if (message.includes(code)) return text;
 	return message.split('\n')[0];

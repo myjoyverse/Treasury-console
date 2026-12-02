@@ -630,6 +630,10 @@ dd {
 	background: var(--held);
 	border-color: var(--held);
 }
+.timeline li.k-cancel::before {
+	background: var(--blocked);
+	border-color: var(--blocked);
+}
 .timeline li.k-sent::before {
 	background: var(--allowed);
 	border-color: var(--allowed);
