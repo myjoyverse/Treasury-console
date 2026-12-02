@@ -8,7 +8,8 @@
 //! An organization has members, an ordered list of rules, and a list of
 //! approved recipients. Its dWallets are given to this program. Every payment
 //! is checked against the rules in order, and the first rule that matches
-//! decides: allow, needs approval, or block. When a payment is allowed or
+//! decides: allow, needs approval, or block. Time locks and spending limits
+//! apply on top. When a payment is allowed or
 //! approved, this program builds the exact bytes to sign for its chain and
 //! issues ika signature vouchers for them.
 //!
@@ -140,6 +141,7 @@ pub mod treasury_rules {
         org.payment_count = 0;
         org.change_count = 0;
         org.default_outcome = rules::OUTCOME_ALLOW;
+        org.rules_version = 0;
         for init in members.iter() {
             push_member(org, init)?;
         }
@@ -208,11 +210,29 @@ pub mod treasury_rules {
         for rule in new_rules.iter() {
             rules::validate(rule, approvers)?;
         }
+        // A spending limit keeps its running total when the rules are saved
+        // again, as long as its name and period are unchanged.
+        let old_rules = org.rules;
+        let old_count = org.rule_count as usize;
+        let old_spending = org.spending;
         org.rules = [Rule::default(); MAX_RULES];
+        org.spending = [SpendingWindow::default(); MAX_RULES];
         for (i, rule) in new_rules.iter().enumerate() {
             org.rules[i] = *rule;
+            if rule.outcome != rules::OUTCOME_SPENDING_LIMIT {
+                continue;
+            }
+            let same = old_rules.iter().take(old_count).position(|o| {
+                o.outcome == rules::OUTCOME_SPENDING_LIMIT
+                    && o.name == rule.name
+                    && o.period_seconds == rule.period_seconds
+            });
+            if let Some(j) = same {
+                org.spending[i] = old_spending[j];
+            }
         }
         org.rule_count = new_rules.len() as u8;
+        org.rules_version = org.rules_version.saturating_add(1);
         bump_change(org);
         emit!(RulesChanged {
             org: org.key(),
@@ -383,9 +403,30 @@ pub mod treasury_rules {
             );
         }
 
-        let decision: Decision = evaluate(org, args.chain, &recipient, recipient_len, args.amount);
-        let lock = rules::time_lock(org, args.chain, &recipient, recipient_len, args.amount);
         let now = Clock::get()?.unix_timestamp;
+        let mut decision: Decision = evaluate(org, args.chain, &recipient, recipient_len, args.amount);
+        let lock = rules::time_lock(org, args.chain, &recipient, recipient_len, args.amount);
+        // Spending limits apply to every payment the other rules let through.
+        let mut limit_left = 0u128;
+        let mut limit_resets_at = 0i64;
+        let mut spend_mask = 0u8;
+        if decision.outcome != rules::OUTCOME_BLOCK {
+            match rules::over_limit(org, args.chain, args.amount, now) {
+                Some(over) => {
+                    decision = Decision {
+                        outcome: rules::OUTCOME_BLOCK,
+                        rule_index: over.rule_index,
+                        rule_name: over.rule_name,
+                        approvals_needed: 0,
+                    };
+                    limit_left = over.left;
+                    limit_resets_at = over.resets_at;
+                }
+                // Counted from the request, so payments still waiting for
+                // approval or in a time lock already use up the limit.
+                None => spend_mask = rules::count_spending(org, args.chain, args.amount, now)?,
+            }
+        }
 
         let index = org.payment_count;
         org.payment_count = index.checked_add(1).ok_or(TreasuryError::Overflow)?;
@@ -413,6 +454,10 @@ pub mod treasury_rules {
         payment.approvals = 0;
         payment.rejections = 0;
         payment.cancelled_by = NO_TIME_LOCK;
+        payment.spend_mask = spend_mask;
+        payment.rules_version = org.rules_version;
+        payment.limit_left = limit_left;
+        payment.limit_resets_at = limit_resets_at;
         match &lock {
             Some(l) if decision.outcome != rules::OUTCOME_BLOCK => {
                 payment.delay_rule_index = l.rule_index;
@@ -466,7 +511,7 @@ pub mod treasury_rules {
         let index = member_index(&ctx.accounts.org, &ctx.accounts.member.key())
             .ok_or(TreasuryError::UnknownMember)?;
         let payment_key = ctx.accounts.payment.key();
-        record_decision(&ctx.accounts.org, &mut ctx.accounts.payment, payment_key, index, approve, false)
+        record_decision(&mut ctx.accounts.org, &mut ctx.accounts.payment, payment_key, index, approve, false)
     }
 
     /// Approve or reject a payment with a passkey. The instruction before
@@ -490,7 +535,7 @@ pub mod treasury_rules {
             &challenge,
             &client_data_json,
         )?;
-        record_decision(org, &mut ctx.accounts.payment, payment_key, member_index, approve, true)
+        record_decision(&mut ctx.accounts.org, &mut ctx.accounts.payment, payment_key, member_index, approve, true)
     }
 
     /// Cancel an approved payment before it is sent, for example during its
@@ -499,7 +544,7 @@ pub mod treasury_rules {
         let index = member_index(&ctx.accounts.org, &ctx.accounts.member.key())
             .ok_or(TreasuryError::UnknownMember)?;
         let payment_key = ctx.accounts.payment.key();
-        record_cancel(&ctx.accounts.org, &mut ctx.accounts.payment, payment_key, index, false)
+        record_cancel(&mut ctx.accounts.org, &mut ctx.accounts.payment, payment_key, index, false)
     }
 
     /// Cancel an approved payment with a passkey: the instruction before this
@@ -521,7 +566,7 @@ pub mod treasury_rules {
             &challenge,
             &client_data_json,
         )?;
-        record_cancel(org, &mut ctx.accounts.payment, payment_key, member_index, true)
+        record_cancel(&mut ctx.accounts.org, &mut ctx.accounts.payment, payment_key, member_index, true)
     }
 
     /// Issue the ika signature vouchers for a ready payment. Anyone can send
@@ -756,12 +801,13 @@ fn mark_ready(payment: &mut Payment, now: i64) -> Result<()> {
     Ok(())
 }
 
-fn record_cancel(org: &Org, payment: &mut Payment, payment_key: Pubkey, member_index: u8, via_passkey: bool) -> Result<()> {
+fn record_cancel(org: &mut Org, payment: &mut Payment, payment_key: Pubkey, member_index: u8, via_passkey: bool) -> Result<()> {
     require!(payment.status == STATUS_READY, TreasuryError::NotCancellable);
     let role = org.members[member_index as usize].role;
     require!(can_approve(role), TreasuryError::NotAllowedForRole);
     payment.status = STATUS_CANCELLED;
     payment.cancelled_by = member_index;
+    rules::return_spending(org, payment);
     emit!(PaymentCancelled {
         org: payment.org,
         payment: payment_key,
@@ -772,7 +818,7 @@ fn record_cancel(org: &Org, payment: &mut Payment, payment_key: Pubkey, member_i
 }
 
 fn record_decision(
-    org: &Org,
+    org: &mut Org,
     payment: &mut Payment,
     payment_key: Pubkey,
     member_index: u8,
@@ -804,6 +850,7 @@ fn record_decision(
         let possible = approvers.saturating_sub(payment.rejections.count_ones());
         if possible < payment.approvals_needed as u32 {
             payment.status = STATUS_REJECTED;
+            rules::return_spending(org, payment);
         }
     }
     emit!(PaymentDecided {
@@ -914,6 +961,7 @@ pub struct ProposePayment<'info> {
 
 #[derive(Accounts)]
 pub struct DecideWithKey<'info> {
+    #[account(mut)]
     pub org: Box<Account<'info, Org>>,
     #[account(mut, has_one = org @ TreasuryError::WrongOrg)]
     pub payment: Box<Account<'info, Payment>>,
@@ -922,6 +970,7 @@ pub struct DecideWithKey<'info> {
 
 #[derive(Accounts)]
 pub struct DecideWithPasskey<'info> {
+    #[account(mut)]
     pub org: Box<Account<'info, Org>>,
     #[account(mut, has_one = org @ TreasuryError::WrongOrg)]
     pub payment: Box<Account<'info, Payment>>,
@@ -1015,16 +1064,29 @@ pub struct Rule {
     /// Which chains the rule covers: bit 0 Solana, bit 1 Ethereum, bit 2
     /// Bitcoin.
     pub chains: u8,
-    /// 0 = allow, 1 = needs approval, 2 = block, 3 = time lock.
+    /// 0 = allow, 1 = needs approval, 2 = block, 3 = time lock, 4 = spending
+    /// limit.
     pub outcome: u8,
     /// For "needs approval": how many approvals.
     pub approvals: u8,
     /// For "time lock": how long a payment waits after its last approval.
     pub delay_seconds: u32,
+    /// For "spending limit": the length of a period.
+    pub period_seconds: u32,
     /// For "amount above": the limit per chain, in lamports, wei and
-    /// satoshis.
+    /// satoshis. For "spending limit": the most that can be spent per period.
     pub limits: [u128; 3],
     pub name: [u8; NAME_LEN],
+}
+
+/// The running total of one spending limit, per chain. A period starts with
+/// the first payment counted in it.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, InitSpace)]
+pub struct SpendingWindow {
+    /// When the current period started.
+    pub started_at: [i64; 3],
+    /// What the period has counted so far. Zero means no period is running.
+    pub spent: [u128; 3],
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, InitSpace)]
@@ -1079,6 +1141,10 @@ pub struct Org {
     pub rules: [Rule; MAX_RULES],
     pub recipient_count: u8,
     pub recipients: [Recipient; MAX_RECIPIENTS],
+    /// Counts every save of the rules.
+    pub rules_version: u64,
+    /// The running total of each spending limit, by rule index.
+    pub spending: [SpendingWindow; MAX_RULES],
 }
 
 pub const WALLET_KIND_SOLANA: u8 = 0;
@@ -1141,6 +1207,14 @@ pub struct Payment {
     pub release_at: i64,
     /// Who cancelled it, when cancelled.
     pub cancelled_by: u8,
+    /// The spending limits this payment is counted under: one bit per rule.
+    pub spend_mask: u8,
+    /// The organization's `rules_version` when the payment was requested.
+    pub rules_version: u64,
+    /// When a spending limit blocked it: how much was left in the period,
+    /// and when the period ends (0 when no period was running).
+    pub limit_left: u128,
+    pub limit_resets_at: i64,
 }
 
 // ── Events: the history ──

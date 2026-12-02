@@ -8,6 +8,9 @@ import {
 	type Chain,
 	CHAINS,
 	type RuleTemplate,
+	SPENDING_PERIOD_MAX_SECONDS,
+	SPENDING_PERIOD_MIN_SECONDS,
+	type SpendingStatus,
 	SYMBOL,
 	TIME_LOCK_MAX_SECONDS,
 	TIME_LOCK_MIN_SECONDS,
@@ -17,7 +20,7 @@ import { Fragment, useEffect, useState } from 'react';
 import { useConsole } from '../App.tsx';
 import { approxUsd, usePrices } from '../prices.ts';
 import { rules } from '../rules.ts';
-import { chainName, ErrorNote, PageHead, shortAddress, useAction } from '../ui.tsx';
+import { chainName, duration, ErrorNote, PageHead, shortAddress, SpendingUsed, useAction } from '../ui.tsx';
 
 const MAX_RULES = 8;
 const MAX_RECIPIENTS = 16;
@@ -40,6 +43,12 @@ const NEW_RULE: Record<RuleTemplate['template'], () => RuleTemplate> = {
 		name: 'Wait a day on large payments',
 		thresholds: { solana: '5', ethereum: '0.5', bitcoin: '0.02' },
 		delaySeconds: 24 * 60 * 60,
+	}),
+	'spending-limit': () => ({
+		template: 'spending-limit',
+		name: 'Daily spending limit',
+		limits: { solana: '20', ethereum: '2', bitcoin: '0.1' },
+		periodSeconds: 24 * 60 * 60,
 	}),
 };
 
@@ -97,6 +106,8 @@ export function Rules() {
 										/>
 									</div>
 									<RuleSentence rule={r} onChange={(x) => update(i, x)} approvers={approvers} prices={prices} />
+									{/* What a saved spending limit has counted so far. */}
+									{!dirty && r.template === 'spending-limit' && <SpendingSoFar status={org.spending.filter((s) => s.ruleIndex === i)} />}
 								</div>
 								{isAdmin && (
 									<div className="tools">
@@ -124,6 +135,8 @@ export function Rules() {
 						{draft.length === 0 ? 'With no rules, every payment is sent.' : 'If no rule applies, the payment is sent.'}
 						{draft.some((r) => r.template === 'time-lock') &&
 							' Waiting periods apply on top of the other rules, wherever they are in the list; if two apply, the longer wait counts.'}
+						{draft.some((r) => r.template === 'spending-limit') &&
+							' Spending limits also apply on top of the other rules, wherever they are in the list: they count every payment that is not blocked.'}
 					</p>
 
 					{isAdmin && draft.length < MAX_RULES && (
@@ -140,6 +153,9 @@ export function Rules() {
 							</button>
 							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['time-lock']()])}>
 								Wait before sending large payments
+							</button>
+							<button type="button" className="secondary" onClick={() => setDraft([...draft, NEW_RULE['spending-limit']()])}>
+								Spending limit per period
 							</button>
 						</div>
 					)}
@@ -191,11 +207,22 @@ export function Rules() {
 function ruleProblems(r: RuleTemplate, approvers: number): string[] {
 	const out: string[] = [];
 	if (!r.name.trim()) out.push('give it a name');
-	const amounts = r.template === 'per-payment-limit' ? r.limits : r.template === 'approved-recipients-only' ? null : r.thresholds;
+	const amounts =
+		r.template === 'per-payment-limit' || r.template === 'spending-limit'
+			? r.limits
+			: r.template === 'approved-recipients-only'
+				? null
+				: r.thresholds;
 	if (amounts) {
-		const set = Object.values(amounts).filter((v) => v !== undefined && v !== '');
+		const set = Object.values(amounts).filter((v): v is string => v !== undefined && v !== '');
 		if (set.length === 0) out.push('fill in at least one amount');
-		if (set.some((v) => !/^\d+(\.\d+)?$/.test(v!) || Number(v) < 0)) out.push('amounts must be plain numbers, like 0.5');
+		if (set.some((v) => !/^\d+(\.\d+)?$/.test(v) || Number(v) < 0)) out.push('amounts must be plain numbers, like 0.5');
+		else if (r.template === 'spending-limit' && set.some((v) => Number(v) === 0)) {
+			out.push('a spending limit must be above zero; leave a network empty for no limit there');
+		}
+	}
+	if (r.template === 'spending-limit' && !(r.periodSeconds >= SPENDING_PERIOD_MIN_SECONDS && r.periodSeconds <= SPENDING_PERIOD_MAX_SECONDS)) {
+		out.push('the period must be between 1 minute and 30 days');
 	}
 	if (r.template === 'approved-recipients-only' && r.chains.length === 0) out.push('pick at least one network');
 	if (r.template === 'time-lock' && !(r.delaySeconds >= TIME_LOCK_MIN_SECONDS && r.delaySeconds <= TIME_LOCK_MAX_SECONDS)) {
@@ -261,6 +288,34 @@ function RuleSentence({
 			</>
 		);
 	}
+	if (rule.template === 'spending-limit') {
+		const periods = PERIODS.some((p) => p.seconds === rule.periodSeconds)
+			? PERIODS
+			: [...PERIODS, { seconds: rule.periodSeconds, label: duration(rule.periodSeconds) }];
+		return (
+			<>
+				<p className="sentence">
+					<span className="verdict block">Block</span> any payment that would take the total paid out in{' '}
+					<select
+						aria-label="Length of the period"
+						value={rule.periodSeconds}
+						onChange={(e) => onChange({ ...rule, periodSeconds: Number(e.target.value) })}
+					>
+						{periods.map((p) => (
+							<option key={p.seconds} value={p.seconds}>
+								{p.label}
+							</option>
+						))}
+					</select>{' '}
+					over <Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} />.
+				</p>
+				<p className="small muted" style={{ marginTop: '0.25rem' }}>
+					Each network has its own total. A period starts with the first payment counted in it. Payments still waiting for
+					approval count; a rejected or cancelled payment gives its amount back.
+				</p>
+			</>
+		);
+	}
 	return (
 		<p className="sentence">
 			<span className="verdict held">Hold</span> any payment over{' '}
@@ -278,6 +333,27 @@ function RuleSentence({
 			</select>{' '}
 			approved it. The person who asks for the payment counts as one approval.
 		</p>
+	);
+}
+
+/** The periods a spending limit offers. The short one is for trying the rule out. */
+const PERIODS = [
+	{ seconds: 5 * 60, label: '5 minutes (to try it out)' },
+	{ seconds: 24 * 60 * 60, label: '1 day' },
+	{ seconds: 7 * 24 * 60 * 60, label: '7 days' },
+	{ seconds: 30 * 24 * 60 * 60, label: '30 days' },
+];
+
+function SpendingSoFar({ status }: { status: SpendingStatus[] }) {
+	if (status.length === 0) return null;
+	return (
+		<ul className="small muted" style={{ margin: '0.5rem 0 0', paddingLeft: '1.25rem' }}>
+			{status.map((s) => (
+				<li key={s.chain}>
+					<SpendingUsed status={s} />
+				</li>
+			))}
+		</ul>
 	);
 }
 

@@ -177,6 +177,31 @@ it to 1 minute over 0.005 SOL.
 - The rules program itself refuses to release the payment for signing before
   the wait is over.
 
+### Spending limit per period
+
+A fifth rule, **Spending limit per period**, caps the total paid out on a
+network over a period: for example, at most 1 SOL per day. The single-payment
+limit checks one payment at a time; this one adds them up. For a quick try,
+pick the 5-minute period.
+
+- Each network has its own total, in that network's coin.
+- A period starts with the first payment counted in it and lasts 1, 7 or 30
+  days from then. It does not follow calendar days or months.
+- A payment counts from the moment it is requested, so payments waiting for
+  approval or in a time lock already use up the limit. A rejected or cancelled
+  payment gives its amount back. Blocked payments never count.
+- A payment that failed to send still counts. The rules program cannot see
+  the other networks, so it cannot tell that a transfer did not go through.
+- Like time locks, spending limits apply on top of the other rules, wherever
+  they are in the list.
+- A blocked payment's page names the rule, says how much is left and when the
+  period ends. The Overview and the Rules page show how much of each limit is
+  used.
+- Saving the rules again keeps a limit's running total, as long as its name
+  and period are unchanged. Renaming it or changing its period starts it from
+  zero. A payment requested before the rules were saved gives nothing back
+  when it is later rejected or cancelled.
+
 ### Freeze
 
 On the Overview, **Freeze all payments** stops every outgoing payment at once,
@@ -197,7 +222,7 @@ To start over on purpose: `npm run setup -- --fresh`.
 
 After `git pull`, run `npm install` and `npm run setup`. Setup rebuilds and
 upgrades the rules program. If the new version stores the organization
-differently (the time lock did), setup says so, makes new wallets, and the
+differently (the time lock and the spending limit did), setup says so, makes new wallets, and the
 console asks you to create the organization again. Test coins in the old
 wallets stay there and the new console cannot reach them, so before updating,
 pay out any you want to keep. Setup puts fresh devnet SOL in the new Solana
@@ -206,7 +231,7 @@ wallet.
 ## Tests
 
 ```sh
-npm run test:program   # the rules program: 25 offline tests, including one per rule flow and the time lock
+npm run test:program   # the rules program: 32 offline tests, including one per rule flow, the time lock and the spending limit
 npm test               # shared code: the exact bytes each network signs
 npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
 ```
@@ -214,7 +239,7 @@ npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w
 The devnet test creates an organization (or reuses it), sets the rules with a
 1-minute time lock, sends an allowed payment, approves a held one with a
 simulated passkey and checks it waits out the lock before it is sent, cancels
-one during its wait, and checks a blocked one and the history. It uses Solana only, because Ethereum and
+one during its wait, runs into an hourly spending limit, and checks a blocked one and the history. It uses Solana only, because Ethereum and
 Bitcoin need faucet coins first.
 
 ## How it fits together

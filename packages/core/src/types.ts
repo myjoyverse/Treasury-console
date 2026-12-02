@@ -65,11 +65,40 @@ export type RuleTemplate =
 			thresholds: Partial<Record<Chain, string>>;
 			/** From 60 seconds to 7 days. */
 			delaySeconds: number;
+	  }
+	| {
+			/**
+			 * The most that can be paid out on a network per period, counted over
+			 * every payment. A period starts with the first payment counted in it.
+			 * Like time locks, spending limits add to the other rules.
+			 */
+			template: 'spending-limit';
+			name: string;
+			limits: Partial<Record<Chain, string>>;
+			/** From 60 seconds to 30 days. */
+			periodSeconds: number;
 	  };
 
 /** The shortest and longest time lock, in seconds. */
 export const TIME_LOCK_MIN_SECONDS = 60;
 export const TIME_LOCK_MAX_SECONDS = 7 * 24 * 60 * 60;
+
+/** The shortest and longest spending period, in seconds. */
+export const SPENDING_PERIOD_MIN_SECONDS = 60;
+export const SPENDING_PERIOD_MAX_SECONDS = 30 * 24 * 60 * 60;
+
+/** How much of one spending limit is used on one network, right now. */
+export interface SpendingStatus {
+	ruleIndex: number;
+	ruleName: string;
+	chain: Chain;
+	limit: string;
+	spent: string;
+	left: string;
+	periodSeconds: number;
+	/** When the running period ends (milliseconds); null when none is running. */
+	periodEndsAt: number | null;
+}
 
 export type Outcome = 'allow' | 'needs-approval' | 'block';
 
@@ -82,6 +111,11 @@ export interface RuleDecision {
 	approvalsNeeded: number;
 	/** The time lock that applies, if any: how long the payment waits once approved. */
 	timeLock: { seconds: number; ruleName: string } | null;
+	/**
+	 * Set when a spending limit blocks the payment: what is left in the
+	 * period, and when the period ends (null when no period is running).
+	 */
+	spendingLimit: { left: string; periodEndsAt: number | null } | null;
 }
 
 export interface PaymentDraft {
@@ -138,6 +172,8 @@ export interface Organization {
 	rules: RuleTemplate[];
 	recipients: ApprovedRecipient[];
 	wallets: Wallet[];
+	/** Each spending limit's running total, per network. */
+	spending: SpendingStatus[];
 	/** Who can change the rules program itself, shown on the trust page. */
 	programAddress: string;
 	programUpgradeAuthority: string | null;

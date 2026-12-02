@@ -174,6 +174,13 @@ function NewPayment({ onSent }: { onSent: () => Promise<void> }) {
 						{preview.ruleIndex === null ? 'No rule applies to this payment.' : `Rule: "${preview.ruleName}"`}
 						{preview.outcome === 'needs-approval' && ` (${preview.approvalsNeeded} approvals; yours counts as one)`}
 					</div>
+					{preview.spendingLimit && (
+						<div className="small">
+							{preview.spendingLimit.periodEndsAt === null
+								? `The limit for a whole period is ${money(draft.chain, preview.spendingLimit.left)}.`
+								: `${Number(preview.spendingLimit.left) > 0 ? `Only ${money(draft.chain, preview.spendingLimit.left)} is` : 'Nothing is'} left in this period, which ends at ${when(preview.spendingLimit.periodEndsAt)}.`}
+						</div>
+					)}
 					{preview.timeLock && (
 						<div className="small">
 							Then it waits {duration(preview.timeLock.seconds)} before sending ("{preview.timeLock.ruleName}").
@@ -341,8 +348,18 @@ function BlockedSlip({ payment: p }: { payment: Payment }) {
 	const { org } = useConsole();
 	const frozen = p.decision.ruleName === 'Payments are frozen';
 	const rule = org.rules[p.decision.ruleIndex ?? -1];
+	const limit = p.decision.spendingLimit;
+	// What the limit has left right now, which may be less than when it blocked.
+	const today = limit ? org.spending.find((s) => s.ruleIndex === p.decision.ruleIndex && s.chain === p.chain && s.ruleName === p.decision.ruleName) : undefined;
+	const leftNow = today && today.periodEndsAt !== null && today.periodEndsAt === limit?.periodEndsAt ? today.left : null;
 	const next = frozen
 		? 'An admin froze all payments. Once they unfreeze, request the payment again.'
+		: limit
+			? limit.periodEndsAt === null
+				? `This payment alone is more than the limit for a whole period (${money(p.chain, limit.left)}). Split it over several periods, or ask an admin whether the limit should change.`
+				: limit.periodEndsAt > Date.now()
+					? `${Number(leftNow ?? limit.left) > 0 ? `Request ${money(p.chain, leftNow ?? limit.left)} or less now, or request` : 'The limit for this period is used up. Request'} the payment again after the period ends at ${when(limit.periodEndsAt)}. An admin can also change the limit.`
+					: 'The period this payment was counted against has ended. Request the payment again.'
 		: rule?.template === 'approved-recipients-only'
 			? 'Ask an admin to add this recipient to the approved list on the Rules page, then request the payment again.'
 			: rule?.template === 'per-payment-limit'
@@ -358,6 +375,9 @@ function BlockedSlip({ payment: p }: { payment: Payment }) {
 				{frozen
 					? 'Payments are frozen for the whole treasury.'
 					: `This rule${p.decision.ruleIndex !== null ? ` (number ${p.decision.ruleIndex + 1} on the Rules page)` : ''} stopped the payment the moment it was requested.`}
+				{limit &&
+					limit.periodEndsAt !== null &&
+					` It would have taken the total paid out in the period over the limit: ${money(p.chain, limit.left)} was left at that moment.`}
 			</p>
 			<Details payment={p} />
 			<div className="next">

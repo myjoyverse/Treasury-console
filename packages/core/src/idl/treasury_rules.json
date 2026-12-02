@@ -62,6 +62,7 @@
       "accounts": [
         {
           "name": "org",
+          "writable": true,
           "relations": [
             "payment"
           ]
@@ -96,6 +97,7 @@
       "accounts": [
         {
           "name": "org",
+          "writable": true,
           "relations": [
             "payment"
           ]
@@ -224,6 +226,7 @@
       "accounts": [
         {
           "name": "org",
+          "writable": true,
           "relations": [
             "payment"
           ]
@@ -264,6 +267,7 @@
       "accounts": [
         {
           "name": "org",
+          "writable": true,
           "relations": [
             "payment"
           ]
@@ -1349,6 +1353,29 @@
                 16
               ]
             }
+          },
+          {
+            "name": "rules_version",
+            "docs": [
+              "Counts every save of the rules."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "spending",
+            "docs": [
+              "The running total of each spending limit, by rule index."
+            ],
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "SpendingWindow"
+                  }
+                },
+                8
+              ]
+            }
           }
         ]
       }
@@ -1609,6 +1636,32 @@
               "Who cancelled it, when cancelled."
             ],
             "type": "u8"
+          },
+          {
+            "name": "spend_mask",
+            "docs": [
+              "The spending limits this payment is counted under: one bit per rule."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "rules_version",
+            "docs": [
+              "The organization's `rules_version` when the payment was requested."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "limit_left",
+            "docs": [
+              "When a spending limit blocked it: how much was left in the period,",
+              "and when the period ends (0 when no period was running)."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "limit_resets_at",
+            "type": "i64"
           }
         ]
       }
@@ -1921,7 +1974,8 @@
           {
             "name": "outcome",
             "docs": [
-              "0 = allow, 1 = needs approval, 2 = block, 3 = time lock."
+              "0 = allow, 1 = needs approval, 2 = block, 3 = time lock, 4 = spending",
+              "limit."
             ],
             "type": "u8"
           },
@@ -1940,10 +1994,17 @@
             "type": "u32"
           },
           {
+            "name": "period_seconds",
+            "docs": [
+              "For \"spending limit\": the length of a period."
+            ],
+            "type": "u32"
+          },
+          {
             "name": "limits",
             "docs": [
               "For \"amount above\": the limit per chain, in lamports, wei and",
-              "satoshis."
+              "satoshis. For \"spending limit\": the most that can be spent per period."
             ],
             "type": {
               "array": [
@@ -1994,6 +2055,42 @@
           {
             "name": "change",
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SpendingWindow",
+      "docs": [
+        "The running total of one spending limit, per chain. A period starts with",
+        "the first payment counted in it."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "started_at",
+            "docs": [
+              "When the current period started."
+            ],
+            "type": {
+              "array": [
+                "i64",
+                3
+              ]
+            }
+          },
+          {
+            "name": "spent",
+            "docs": [
+              "What the period has counted so far. Zero means no period is running."
+            ],
+            "type": {
+              "array": [
+                "u128",
+                3
+              ]
+            }
           }
         ]
       }

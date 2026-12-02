@@ -25,6 +25,7 @@ import type {
 	Role,
 	RuleDecision,
 	RuleTemplate,
+	SpendingStatus,
 	Wallet,
 } from './types.ts';
 import { CHAIN_BY_INDEX, CHAIN_INDEX, fromBaseUnits, SYMBOL, toBaseUnits } from './units.ts';
@@ -37,9 +38,11 @@ export const ROLE_BY_CODE: Role[] = ['admin', 'approver', 'auditor'];
 
 const KIND_AMOUNT_ABOVE = 0;
 const KIND_RECIPIENT_NOT_APPROVED = 1;
+const KIND_EVERY_PAYMENT = 2;
 const OUTCOME_CODE: Record<Outcome, number> = { allow: 0, 'needs-approval': 1, block: 2 };
 const OUTCOME_BY_CODE: Outcome[] = ['allow', 'needs-approval', 'block'];
 const OUTCOME_TIME_LOCK = 3;
+const OUTCOME_SPENDING_LIMIT = 4;
 const STATUS_BY_CODE: PaymentStatus[] = ['needs-approval', 'ready', 'blocked', 'rejected', 'signing', 'cancelled'];
 const NO_TIME_LOCK = 255;
 export const NO_RULE = 255;
@@ -143,6 +146,7 @@ export function ruleToProgram(rule: RuleTemplate) {
 		name: textToBytes32(rule.name),
 		approvals: 0,
 		delay_seconds: 0,
+		period_seconds: 0,
 		limits: [new BN(0), new BN(0), new BN(0)],
 	};
 	switch (rule.template) {
@@ -179,6 +183,15 @@ export function ruleToProgram(rule: RuleTemplate) {
 				delay_seconds: rule.delaySeconds,
 				limits: limitsToBase(rule.thresholds),
 			};
+		case 'spending-limit':
+			return {
+				...base,
+				kind: KIND_EVERY_PAYMENT,
+				chains: chainMask(Object.keys(rule.limits) as Chain[]),
+				outcome: OUTCOME_SPENDING_LIMIT,
+				period_seconds: rule.periodSeconds,
+				limits: limitsToBase(rule.limits),
+			};
 	}
 }
 
@@ -189,6 +202,9 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 	const name = bytes32ToText(r.name);
 	if (r.kind === KIND_RECIPIENT_NOT_APPROVED) {
 		return { template: 'approved-recipients-only', name, chains: chainsOf(r.chains) };
+	}
+	if (r.outcome === OUTCOME_SPENDING_LIMIT) {
+		return { template: 'spending-limit', name, limits: limitsFromBase(r.chains, r.limits), periodSeconds: r.period_seconds };
 	}
 	if (r.outcome === OUTCOME_TIME_LOCK) {
 		return { template: 'time-lock', name, thresholds: limitsFromBase(r.chains, r.limits), delaySeconds: r.delay_seconds };
@@ -222,11 +238,34 @@ function recipientFromProgram(r: Decoded): ApprovedRecipient {
 
 /**
  * What the rules program will decide for a payment, computed the same way
- * (first matching rule decides). A preview only: the program decides.
+ * (first matching rule decides; time locks and spending limits apply on
+ * top). A preview only: the program decides.
  */
-export function previewDecision(org: Organization, chain: Chain, to: string, amount: bigint): RuleDecision {
+export function previewDecision(org: Organization, chain: Chain, to: string, amount: bigint, now = Date.now()): RuleDecision {
+	const first = firstMatch(org, chain, to, amount);
+	if (first.outcome === 'block') return first;
+	// Spending limits apply to every payment the other rules let through.
+	for (const s of org.spending) {
+		if (s.chain !== chain) continue;
+		const running = s.periodEndsAt !== null && s.periodEndsAt > now;
+		const left = running ? toBaseUnits(chain, s.left) : toBaseUnits(chain, s.limit);
+		if (amount > left) {
+			return {
+				outcome: 'block',
+				ruleName: s.ruleName,
+				ruleIndex: s.ruleIndex,
+				approvalsNeeded: 0,
+				timeLock: null,
+				spendingLimit: { left: fromBaseUnits(chain, left), periodEndsAt: running ? s.periodEndsAt : null },
+			};
+		}
+	}
+	return first;
+}
+
+function firstMatch(org: Organization, chain: Chain, to: string, amount: bigint): RuleDecision {
 	if (org.frozen) {
-		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0, timeLock: null };
+		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0, timeLock: null, spendingLimit: null };
 	}
 	const toBytes = addressToBytes(chain, to);
 	const sameBytes = (r: ApprovedRecipient) => {
@@ -249,7 +288,7 @@ export function previewDecision(org: Organization, chain: Chain, to: string, amo
 	}
 	// Otherwise the first matching rule decides.
 	for (const [i, rule] of org.rules.entries()) {
-		if (rule.template === 'time-lock' || !matches(rule)) continue;
+		if (rule.template === 'time-lock' || rule.template === 'spending-limit' || !matches(rule)) continue;
 		const p = ruleToProgram(rule);
 		const outcome = OUTCOME_BY_CODE[p.outcome];
 		return {
@@ -258,9 +297,10 @@ export function previewDecision(org: Organization, chain: Chain, to: string, amo
 			ruleIndex: i,
 			approvalsNeeded: outcome === 'needs-approval' ? p.approvals : 0,
 			timeLock: outcome === 'block' ? null : timeLock,
+			spendingLimit: null,
 		};
 	}
-	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0, timeLock };
+	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0, timeLock, spendingLimit: null };
 }
 
 // ── Accounts ──
@@ -301,11 +341,36 @@ export function orgFromProgram(
 		key: m.key.toBase58(),
 		hasPasskey: m.has_passkey,
 	}));
+	const now = Date.now();
+	const spending: SpendingStatus[] = [];
+	o.rules.slice(0, o.rule_count).forEach((rule: Decoded, ruleIndex: number) => {
+		if (rule.outcome !== OUTCOME_SPENDING_LIMIT) return;
+		for (const chain of chainsOf(rule.chains)) {
+			const c = CHAIN_INDEX[chain];
+			const limit = BigInt(rule.limits[c].toString());
+			const counted = BigInt(o.spending[ruleIndex].spent[c].toString());
+			const endsAt = (Number(o.spending[ruleIndex].started_at[c].toString()) + rule.period_seconds) * 1000;
+			// Nothing counted, or the period is over: the next payment starts a new one.
+			const running = counted > 0n && endsAt > now;
+			const spent = running ? counted : 0n;
+			spending.push({
+				ruleIndex,
+				ruleName: bytes32ToText(rule.name),
+				chain,
+				limit: fromBaseUnits(chain, limit),
+				spent: fromBaseUnits(chain, spent),
+				left: fromBaseUnits(chain, limit > spent ? limit - spent : 0n),
+				periodSeconds: rule.period_seconds,
+				periodEndsAt: running ? endsAt : null,
+			});
+		}
+	});
 	return {
 		id: address.toBase58(),
 		name: bytes32ToText(o.name),
 		frozen: o.frozen,
 		members,
+		spending,
 		rules: o.rules.slice(0, o.rule_count).map(ruleFromProgram),
 		recipients: o.recipients.slice(0, o.recipient_count).map(recipientFromProgram),
 		wallets,
@@ -320,7 +385,15 @@ function decisionFrom(p: Decoded): RuleDecision {
 		p.status === 2 ? 'block' : p.approvals_needed > 0 ? 'needs-approval' : 'allow';
 	const timeLock =
 		p.delay_rule_index === NO_TIME_LOCK ? null : { seconds: p.delay_seconds, ruleName: bytes32ToText(p.delay_rule_name) };
-	return { outcome, ruleName: bytes32ToText(p.rule_name), ruleIndex, approvalsNeeded: p.approvals_needed, timeLock };
+	// Only a spending limit records what was left when it blocked.
+	const left = BigInt(p.limit_left.toString());
+	const resetsAt = Number(p.limit_resets_at.toString());
+	const chain = CHAIN_BY_INDEX[p.chain];
+	const spendingLimit =
+		p.status === 2 && (left > 0n || resetsAt > 0)
+			? { left: fromBaseUnits(chain, left), periodEndsAt: resetsAt > 0 ? resetsAt * 1000 : null }
+			: null;
+	return { outcome, ruleName: bytes32ToText(p.rule_name), ruleIndex, approvalsNeeded: p.approvals_needed, timeLock, spendingLimit };
 }
 
 function bitsToNames(bits: number, members: Member[]): string[] {
@@ -479,7 +552,7 @@ export const ix = {
 		};
 	},
 	decideWithKey(programId: PublicKey, org: PublicKey, payment: PublicKey, member: PublicKey, approve: boolean) {
-		return instruction(programId, 'decide_with_key', { approve }, [r(org), w(payment), r(member, true)]);
+		return instruction(programId, 'decide_with_key', { approve }, [w(org), w(payment), r(member, true)]);
 	},
 	decideWithPasskey(
 		programId: PublicKey,
@@ -493,18 +566,18 @@ export const ix = {
 			programId,
 			'decide_with_passkey',
 			{ member_index: memberIndex, approve, client_data_json: Buffer.from(clientDataJson) },
-			[r(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
+			[w(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
 		);
 	},
 	cancelWithKey(programId: PublicKey, org: PublicKey, payment: PublicKey, member: PublicKey) {
-		return instruction(programId, 'cancel_with_key', {}, [r(org), w(payment), r(member, true)]);
+		return instruction(programId, 'cancel_with_key', {}, [w(org), w(payment), r(member, true)]);
 	},
 	cancelWithPasskey(programId: PublicKey, org: PublicKey, payment: PublicKey, memberIndex: number, clientDataJson: Uint8Array) {
 		return instruction(
 			programId,
 			'cancel_with_passkey',
 			{ member_index: memberIndex, client_data_json: Buffer.from(clientDataJson) },
-			[r(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
+			[w(org), w(payment), r(SYSVAR_INSTRUCTIONS_PUBKEY)],
 		);
 	},
 	executePayment(

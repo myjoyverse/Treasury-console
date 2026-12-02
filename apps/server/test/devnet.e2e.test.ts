@@ -97,7 +97,15 @@ const RULES: RuleTemplate[] = [
 		thresholds: { solana: '0.005', ethereum: '0.005', bitcoin: '0.00005' },
 		delaySeconds: 60,
 	},
+	{
+		// A new name each run starts a new total: the organization is reused.
+		template: 'spending-limit',
+		name: `Hourly cap ${Date.now().toString(36)}`,
+		limits: { solana: '0.03' },
+		periodSeconds: 3600,
+	},
 ];
+const CAP = RULES[4].name;
 
 describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 	let org: Organization;
@@ -200,6 +208,31 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		p = await waitFor(id, () => true);
 		expect(p.status).toBe('cancelled');
 		expect(await connection.getBalance(supplier.publicKey)).toBe(0.022 * LAMPORTS_PER_SOL);
+	});
+
+	it('blocks a payment that would take the hour over the spending limit', async () => {
+		const used = async () => (await api<{ organization: Organization }>('/state')).organization.spending.find((s) => s.ruleName === CAP)!;
+		// 0.002 and 0.02 were sent; the cancelled 0.006 gave its amount back.
+		let status = await used();
+		expect(status).toMatchObject({ chain: 'solana', limit: '0.03', spent: '0.022', left: '0.008' });
+		expect(status.periodEndsAt!).toBeGreaterThan(Date.now());
+
+		const draft: PaymentDraft = { chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.009', memo: 'Over the cap' };
+		expect(await api('/check', { draft })).toMatchObject({ outcome: 'block', ruleName: CAP, spendingLimit: { left: '0.008' } });
+		const blocked = await waitFor(await pay(draft), () => true);
+		expect(blocked.status).toBe('blocked');
+		expect(blocked.decision).toMatchObject({ ruleName: CAP, spendingLimit: { left: '0.008', periodEndsAt: status.periodEndsAt } });
+		// A blocked payment does not count.
+		expect((await used()).spent).toBe('0.022');
+
+		// A smaller payment still fits.
+		const id = await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.004', memo: 'Under the cap' });
+		const p = await waitFor(id, (x) => x.status === 'sent' || x.status === 'failed');
+		expect(p.error).toBeNull();
+		expect(p.status).toBe('sent');
+		status = await used();
+		expect(status).toMatchObject({ spent: '0.026', left: '0.004' });
+		expect(await connection.getBalance(supplier.publicKey)).toBe(0.026 * LAMPORTS_PER_SOL);
 	});
 
 	it('blocks a payment to an unknown address and names the rule', async () => {
