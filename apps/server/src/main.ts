@@ -69,13 +69,20 @@ const route = (fn: Handler) => async (req: Request, res: Response, next: NextFun
 
 // ── Reading ──
 
+/** The phone's address while `npm run phone` runs. */
+function phone(): { phoneUrl: string | null; phonePermanent: boolean } {
+	if (!existsSync(paths.phoneUrl)) return { phoneUrl: null, phonePermanent: false };
+	const saved = JSON.parse(readFileSync(paths.phoneUrl, 'utf8')) as { url: string; permanent: boolean };
+	return { phoneUrl: saved.url, phonePermanent: saved.permanent };
+}
+
 app.get(
 	'/api/state',
 	route(async () => ({
 		organization: await treasury.organization(),
 		wallets: treasury.walletsFromSetup(),
 		programAddress: treasury.programId.toBase58(),
-		phoneUrl: existsSync(paths.phoneUrl) ? readFileSync(paths.phoneUrl, 'utf8').trim() : null,
+		...phone(),
 	})),
 );
 app.get('/api/balances', route(() => treasury.balances()));

@@ -72,7 +72,7 @@ export function People() {
 							)}
 							{inviting === m.index && (
 								<div style={{ gridColumn: '1 / -1' }}>
-									<PhoneInvite member={m} phoneUrl={state.phoneUrl} />
+									<PhoneInvite member={m} phoneUrl={state.phoneUrl} permanent={state.phonePermanent} />
 								</div>
 							)}
 						</div>
@@ -107,7 +107,7 @@ export function People() {
 	);
 }
 
-function PhoneInvite({ member, phoneUrl }: { member: Member; phoneUrl: string | null }) {
+function PhoneInvite({ member, phoneUrl, permanent }: { member: Member; phoneUrl: string | null; permanent: boolean }) {
 	const [qr, setQr] = useState<string | null>(null);
 	const link = phoneUrl ? `${phoneUrl}/join?member=${member.index}` : null;
 	useEffect(() => {
@@ -131,7 +131,11 @@ function PhoneInvite({ member, phoneUrl }: { member: Member; phoneUrl: string | 
 					the top of this page.
 				</p>
 				<p className="small muted mono">{link}</p>
-				<p className="small muted">The address changes each time the phone link restarts; passkeys then need setting up again.</p>
+				<p className="small muted">
+					{permanent
+						? 'This address stays the same when the phone link restarts, so passkeys keep working.'
+						: 'This is a temporary address: it changes each time the phone link restarts, and passkeys then need setting up again. The README explains how to get a permanent one.'}
+				</p>
 			</div>
 		</div>
 	);

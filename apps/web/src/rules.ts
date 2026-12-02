@@ -134,6 +134,7 @@ export interface ConsoleState {
 	wallets: Wallet[];
 	programAddress: string;
 	phoneUrl: string | null;
+	phonePermanent: boolean;
 }
 
 export interface PendingPasskey {
