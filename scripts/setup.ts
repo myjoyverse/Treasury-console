@@ -200,7 +200,17 @@ save();
 
 step('Wallets on the ika network');
 const rootSeed = Uint8Array.from(Buffer.from(readFileSync(paths.rootSeed, 'utf8').trim(), 'hex'));
-const ika = await connectIka(connection, e.ikaProgramId, e.ikaGrpc, rootSeed);
+// The first request after a long deploy sometimes fails: try a few times.
+const ika = await (async () => {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await connectIka(connection, e.ikaProgramId, e.ikaGrpc, rootSeed);
+		} catch (err) {
+			if (attempt === 3 || !String(err).includes('fetch failed')) throw err;
+			await new Promise((r) => setTimeout(r, 3000));
+		}
+	}
+})();
 try {
 	await prepareUser(ika, connection, feePayer, deployment.ika, save);
 	ok('Registered with the ika network');
