@@ -184,9 +184,15 @@ network over a period: for example, at most 1 SOL per day. The single-payment
 limit checks one payment at a time; this one adds them up. For a quick try,
 pick the 5-minute period.
 
+The period is one of two kinds:
+
+- **A calendar day, week or month.** It is counted in UTC, and a week starts
+  on Monday. A calendar day therefore ends at midnight UTC, which is not
+  midnight where you are unless you are on UTC.
+- **A fixed length from the first payment** (1, 7 or 30 days). It starts with
+  the first payment counted in it.
+
 - Each network has its own total, in that network's coin.
-- A period starts with the first payment counted in it and lasts 1, 7 or 30
-  days from then. It does not follow calendar days or months.
 - A payment counts from the moment it is requested, so payments waiting for
   approval or in a time lock already use up the limit. A rejected or cancelled
   payment gives its amount back. Blocked payments never count.
@@ -231,7 +237,7 @@ wallet.
 ## Tests
 
 ```sh
-npm run test:program   # the rules program: 32 offline tests, including one per rule flow, the time lock and the spending limit
+npm run test:program   # the rules program: 38 offline tests, including one per rule flow, the time lock and the spending limit
 npm test               # shared code: the exact bytes each network signs
 npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
 ```

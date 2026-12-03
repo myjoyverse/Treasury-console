@@ -11,7 +11,7 @@ const DAY = 86_400;
 const rules: RuleTemplate[] = [
 	{ template: 'approved-recipients-only', name: 'Approved only', chains: ['solana'] },
 	{ template: 'approval-over-threshold', name: 'Two above 1 SOL', thresholds: { solana: '1' }, approvals: 2 },
-	{ template: 'spending-limit', name: 'At most 3 SOL a day', limits: { solana: '3', ethereum: '0.3' }, periodSeconds: DAY },
+	{ template: 'spending-limit', name: 'At most 3 SOL a day', limits: { solana: '3', ethereum: '0.3' }, period: { kind: 'fixed', seconds: DAY } },
 ];
 
 const used = (spent: string, left: string, periodEndsAt: number | null): SpendingStatus => ({
@@ -21,7 +21,7 @@ const used = (spent: string, left: string, periodEndsAt: number | null): Spendin
 	limit: '3',
 	spent,
 	left,
-	periodSeconds: DAY,
+	period: { kind: 'fixed', seconds: DAY },
 	periodEndsAt,
 });
 
@@ -34,6 +34,20 @@ describe('spending limit', () => {
 	it('round-trips through the rules program format', () => {
 		for (const rule of rules) expect(P.ruleFromProgram(P.ruleToProgram(rule))).toEqual(rule);
 		expect(P.ruleToProgram(rules[2])).toMatchObject({ kind: 2, outcome: 4, chains: 0b011, period_seconds: DAY });
+	});
+
+	it('stores calendar periods as 1, 2 and 3, and ends them on UTC boundaries', () => {
+		for (const [i, unit] of (['day', 'week', 'month'] as const).entries()) {
+			const rule: RuleTemplate = { template: 'spending-limit', name: 'Cap', limits: { solana: '1' }, period: { kind: 'calendar', unit } };
+			expect(P.ruleToProgram(rule).period_seconds).toBe(i + 1);
+			expect(P.ruleFromProgram(P.ruleToProgram(rule))).toEqual(rule);
+		}
+		const monday = Date.UTC(2026, 10, 30);
+		expect(P.periodEnd({ kind: 'calendar', unit: 'day' }, Date.UTC(2026, 11, 3))).toBe(Date.UTC(2026, 11, 4));
+		expect(P.periodEnd({ kind: 'calendar', unit: 'week' }, monday)).toBe(Date.UTC(2026, 11, 7));
+		expect(P.periodEnd({ kind: 'calendar', unit: 'month' }, Date.UTC(2026, 11, 1))).toBe(Date.UTC(2027, 0, 1));
+		expect(P.periodEnd({ kind: 'calendar', unit: 'month' }, Date.UTC(2024, 1, 1))).toBe(Date.UTC(2024, 2, 1));
+		expect(P.periodEnd({ kind: 'fixed', seconds: 3600 }, 1000)).toBe(3_601_000);
 	});
 
 	it('blocks a payment that would take the period over the limit', () => {

@@ -25,6 +25,7 @@ import type {
 	Role,
 	RuleDecision,
 	RuleTemplate,
+	SpendingPeriod,
 	SpendingStatus,
 	Wallet,
 } from './types.ts';
@@ -141,6 +142,27 @@ function limitsFromBase(mask: number, limits: BN[]): Partial<Record<Chain, strin
 	return out;
 }
 
+// The rules program stores a calendar period as 1, 2 or 3 where a fixed
+// period has its length in seconds (60 or more).
+const CALENDAR_UNITS = ['day', 'week', 'month'] as const;
+
+function periodToProgram(period: SpendingPeriod): number {
+	return period.kind === 'calendar' ? CALENDAR_UNITS.indexOf(period.unit) + 1 : period.seconds;
+}
+
+function periodFromProgram(seconds: number): SpendingPeriod {
+	return seconds >= 1 && seconds <= 3 ? { kind: 'calendar', unit: CALENDAR_UNITS[seconds - 1] } : { kind: 'fixed', seconds };
+}
+
+/** When a period that started at `startMs` ends, in milliseconds. Calendar periods are in UTC. */
+export function periodEnd(period: SpendingPeriod, startMs: number): number {
+	if (period.kind === 'fixed') return startMs + period.seconds * 1000;
+	const d = new Date(startMs);
+	if (period.unit === 'day') return startMs + 86_400_000;
+	if (period.unit === 'week') return startMs + 7 * 86_400_000;
+	return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+}
+
 export function ruleToProgram(rule: RuleTemplate) {
 	const base = {
 		name: textToBytes32(rule.name),
@@ -189,7 +211,7 @@ export function ruleToProgram(rule: RuleTemplate) {
 				kind: KIND_EVERY_PAYMENT,
 				chains: chainMask(Object.keys(rule.limits) as Chain[]),
 				outcome: OUTCOME_SPENDING_LIMIT,
-				period_seconds: rule.periodSeconds,
+				period_seconds: periodToProgram(rule.period),
 				limits: limitsToBase(rule.limits),
 			};
 	}
@@ -204,7 +226,7 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 		return { template: 'approved-recipients-only', name, chains: chainsOf(r.chains) };
 	}
 	if (r.outcome === OUTCOME_SPENDING_LIMIT) {
-		return { template: 'spending-limit', name, limits: limitsFromBase(r.chains, r.limits), periodSeconds: r.period_seconds };
+		return { template: 'spending-limit', name, limits: limitsFromBase(r.chains, r.limits), period: periodFromProgram(r.period_seconds) };
 	}
 	if (r.outcome === OUTCOME_TIME_LOCK) {
 		return { template: 'time-lock', name, thresholds: limitsFromBase(r.chains, r.limits), delaySeconds: r.delay_seconds };
@@ -349,7 +371,8 @@ export function orgFromProgram(
 			const c = CHAIN_INDEX[chain];
 			const limit = BigInt(rule.limits[c].toString());
 			const counted = BigInt(o.spending[ruleIndex].spent[c].toString());
-			const endsAt = (Number(o.spending[ruleIndex].started_at[c].toString()) + rule.period_seconds) * 1000;
+			const period = periodFromProgram(rule.period_seconds);
+			const endsAt = periodEnd(period, Number(o.spending[ruleIndex].started_at[c].toString()) * 1000);
 			// Nothing counted, or the period is over: the next payment starts a new one.
 			const running = counted > 0n && endsAt > now;
 			const spent = running ? counted : 0n;
@@ -360,7 +383,7 @@ export function orgFromProgram(
 				limit: fromBaseUnits(chain, limit),
 				spent: fromBaseUnits(chain, spent),
 				left: fromBaseUnits(chain, limit > spent ? limit - spent : 0n),
-				periodSeconds: rule.period_seconds,
+				period,
 				periodEndsAt: running ? endsAt : null,
 			});
 		}

@@ -10,6 +10,7 @@ import {
 	type RuleTemplate,
 	SPENDING_PERIOD_MAX_SECONDS,
 	SPENDING_PERIOD_MIN_SECONDS,
+	type SpendingPeriod,
 	type SpendingStatus,
 	SYMBOL,
 	TIME_LOCK_MAX_SECONDS,
@@ -48,7 +49,7 @@ const NEW_RULE: Record<RuleTemplate['template'], () => RuleTemplate> = {
 		template: 'spending-limit',
 		name: 'Daily spending limit',
 		limits: { solana: '20', ethereum: '2', bitcoin: '0.1' },
-		periodSeconds: 24 * 60 * 60,
+		period: { kind: 'calendar', unit: 'day' },
 	}),
 };
 
@@ -221,7 +222,11 @@ function ruleProblems(r: RuleTemplate, approvers: number): string[] {
 			out.push('a spending limit must be above zero; leave a network empty for no limit there');
 		}
 	}
-	if (r.template === 'spending-limit' && !(r.periodSeconds >= SPENDING_PERIOD_MIN_SECONDS && r.periodSeconds <= SPENDING_PERIOD_MAX_SECONDS)) {
+	if (
+		r.template === 'spending-limit' &&
+		r.period.kind === 'fixed' &&
+		!(r.period.seconds >= SPENDING_PERIOD_MIN_SECONDS && r.period.seconds <= SPENDING_PERIOD_MAX_SECONDS)
+	) {
 		out.push('the period must be between 1 minute and 30 days');
 	}
 	if (r.template === 'approved-recipients-only' && r.chains.length === 0) out.push('pick at least one network');
@@ -289,20 +294,21 @@ function RuleSentence({
 		);
 	}
 	if (rule.template === 'spending-limit') {
-		const periods = PERIODS.some((p) => p.seconds === rule.periodSeconds)
+		const current = periodKey(rule.period);
+		const periods = PERIODS.some((p) => periodKey(p.period) === current)
 			? PERIODS
-			: [...PERIODS, { seconds: rule.periodSeconds, label: duration(rule.periodSeconds) }];
+			: [...PERIODS, { period: rule.period, label: rule.period.kind === 'fixed' ? duration(rule.period.seconds) : rule.period.unit }];
 		return (
 			<>
 				<p className="sentence">
 					<span className="verdict block">Block</span> any payment that would take the total paid out in{' '}
 					<select
 						aria-label="Length of the period"
-						value={rule.periodSeconds}
-						onChange={(e) => onChange({ ...rule, periodSeconds: Number(e.target.value) })}
+						value={current}
+						onChange={(e) => onChange({ ...rule, period: periods.find((p) => periodKey(p.period) === e.target.value)!.period })}
 					>
 						{periods.map((p) => (
-							<option key={p.seconds} value={p.seconds}>
+							<option key={periodKey(p.period)} value={periodKey(p.period)}>
 								{p.label}
 							</option>
 						))}
@@ -310,8 +316,11 @@ function RuleSentence({
 					over <Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} />.
 				</p>
 				<p className="small muted" style={{ marginTop: '0.25rem' }}>
-					Each network has its own total. A period starts with the first payment counted in it. Payments still waiting for
-					approval count; a rejected or cancelled payment gives its amount back.
+					Each network has its own total.{' '}
+					{rule.period.kind === 'calendar'
+						? `A calendar ${rule.period.unit} is counted in UTC${rule.period.unit === 'week' ? ', from Monday' : ''}, which can differ from your local time.`
+						: 'This period starts with the first payment counted in it.'}{' '}
+					Payments still waiting for approval count; a rejected or cancelled payment gives its amount back.
 				</p>
 			</>
 		);
@@ -337,12 +346,17 @@ function RuleSentence({
 }
 
 /** The periods a spending limit offers. The short one is for trying the rule out. */
-const PERIODS = [
-	{ seconds: 5 * 60, label: '5 minutes (to try it out)' },
-	{ seconds: 24 * 60 * 60, label: '1 day' },
-	{ seconds: 7 * 24 * 60 * 60, label: '7 days' },
-	{ seconds: 30 * 24 * 60 * 60, label: '30 days' },
+const PERIODS: { period: SpendingPeriod; label: string }[] = [
+	{ period: { kind: 'calendar', unit: 'day' }, label: 'a calendar day' },
+	{ period: { kind: 'calendar', unit: 'week' }, label: 'a calendar week' },
+	{ period: { kind: 'calendar', unit: 'month' }, label: 'a calendar month' },
+	{ period: { kind: 'fixed', seconds: 24 * 60 * 60 }, label: '1 day from the first payment' },
+	{ period: { kind: 'fixed', seconds: 7 * 24 * 60 * 60 }, label: '7 days from the first payment' },
+	{ period: { kind: 'fixed', seconds: 30 * 24 * 60 * 60 }, label: '30 days from the first payment' },
+	{ period: { kind: 'fixed', seconds: 5 * 60 }, label: '5 minutes (to try it out)' },
 ];
+
+const periodKey = (p: SpendingPeriod) => (p.kind === 'calendar' ? p.unit : String(p.seconds));
 
 function SpendingSoFar({ status }: { status: SpendingStatus[] }) {
 	if (status.length === 0) return null;

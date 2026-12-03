@@ -1223,11 +1223,97 @@ fn spending_limits_come_after_the_rules_that_block() {
     assert_eq!(spent_sol(&ctx, &o), 0);
 }
 
+fn set_clock(ctx: &mut DWalletTestContext, unix_timestamp: i64) {
+    let seconds = unix_timestamp - now(ctx);
+    advance_clock(ctx, seconds);
+}
+
+#[test]
+fn a_calendar_day_limit_resets_at_midnight_utc() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_DAY)).unwrap();
+    // Thursday 3 December 2026, 23:00 UTC.
+    let midnight = 1_796_256_000;
+    set_clock(&mut ctx, midnight + 23 * HOUR as i64);
+    for _ in 0..3 {
+        assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_READY);
+    }
+    // The period is the calendar day, not 24 hours from the first payment.
+    let org: tr::Org = read(&ctx, &o.org);
+    assert_eq!(org.spending[3].started_at[0], midnight);
+    let p = pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_left, 3 * SOL / 10);
+    assert_eq!(p.limit_resets_at, midnight + DAY as i64);
+
+    // One second before midnight it still holds; at midnight a new day starts.
+    set_clock(&mut ctx, midnight + DAY as i64 - 1);
+    assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_BLOCKED);
+    set_clock(&mut ctx, midnight + DAY as i64);
+    assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_READY);
+    let org: tr::Org = read(&ctx, &o.org);
+    assert_eq!(org.spending[3].started_at[0], midnight + DAY as i64);
+    assert_eq!(org.spending[3].spent[0], 9 * SOL / 10);
+}
+
+#[test]
+fn calendar_week_and_month_limits_end_on_monday_and_on_the_first() {
+    // Thursday 3 December 2026, 15:00 UTC.
+    let thursday = 1_796_256_000 + 15 * HOUR as i64;
+    let monday = 1_796_256_000 + 4 * DAY as i64; // 7 December
+    let january = 1_796_256_000 + 29 * DAY as i64; // 1 January 2027
+
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_WEEK)).unwrap();
+    set_clock(&mut ctx, thursday);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    let p = pay_sol(&mut ctx, &o, 3 * SOL);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_resets_at, monday);
+    set_clock(&mut ctx, monday);
+    assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_READY);
+    assert_eq!(spent_sol(&ctx, &o), 9 * SOL / 10);
+
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_MONTH)).unwrap();
+    set_clock(&mut ctx, thursday);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    let p = pay_sol(&mut ctx, &o, 3 * SOL);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_resets_at, january);
+    // A week later it is still December: the total carries on.
+    set_clock(&mut ctx, thursday + 7 * DAY as i64);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    assert_eq!(spent_sol(&ctx, &o), 18 * SOL / 10);
+    set_clock(&mut ctx, january);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    assert_eq!(spent_sol(&ctx, &o), 9 * SOL / 10);
+}
+
+#[test]
+fn a_cancelled_payment_gives_back_only_within_its_calendar_day() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_DAY)).unwrap();
+    add_rule(&mut ctx, &o, time_lock_rule(2 * DAY)).unwrap();
+    let midnight = 1_796_256_000;
+    set_clock(&mut ctx, midnight + 10 * HOUR as i64);
+    let first = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 9 * SOL / 10)).unwrap();
+    let second = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 8 * SOL / 10)).unwrap();
+    cancel_with_key(&mut ctx, &o, &o.carol, &first).unwrap();
+    assert_eq!(spent_sol(&ctx, &o), 8 * SOL / 10);
+    // The next day has its own total: yesterday's payment gives nothing back to it.
+    set_clock(&mut ctx, midnight + DAY as i64 + HOUR as i64);
+    pay_sol(&mut ctx, &o, 6 * SOL / 10);
+    cancel_with_key(&mut ctx, &o, &o.carol, &second).unwrap();
+    assert_eq!(spent_sol(&ctx, &o), 6 * SOL / 10);
+}
+
 #[test]
 fn spending_limit_rules_are_checked() {
     let (mut ctx, o) = setup();
     let invalid = err_code(tr::TreasuryError::InvalidRule);
-    for bad in [59, 30 * DAY + 1] {
+    // 1, 2 and 3 name calendar periods; anything else under a minute is refused.
+    for bad in [0, 4, 59, 30 * DAY + 1] {
         expect_error(add_rule(&mut ctx, &o, spending_rule(bad)), invalid);
     }
     // A covered network needs a limit above zero.

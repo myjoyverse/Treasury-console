@@ -69,15 +69,20 @@ export type RuleTemplate =
 	| {
 			/**
 			 * The most that can be paid out on a network per period, counted over
-			 * every payment. A period starts with the first payment counted in it.
-			 * Like time locks, spending limits add to the other rules.
+			 * every payment. Like time locks, spending limits add to the other rules.
 			 */
 			template: 'spending-limit';
 			name: string;
 			limits: Partial<Record<Chain, string>>;
-			/** From 60 seconds to 30 days. */
-			periodSeconds: number;
+			period: SpendingPeriod;
 	  };
+
+/**
+ * How long a spending limit counts for. A fixed period starts with the first
+ * payment counted in it and lasts 60 seconds to 30 days. A calendar period is
+ * a day, a week starting on Monday, or a month, in UTC.
+ */
+export type SpendingPeriod = { kind: 'fixed'; seconds: number } | { kind: 'calendar'; unit: 'day' | 'week' | 'month' };
 
 /** The shortest and longest time lock, in seconds. */
 export const TIME_LOCK_MIN_SECONDS = 60;
@@ -95,7 +100,7 @@ export interface SpendingStatus {
 	limit: string;
 	spent: string;
 	left: string;
-	periodSeconds: number;
+	period: SpendingPeriod;
 	/** When the running period ends (milliseconds); null when none is running. */
 	periodEndsAt: number | null;
 }

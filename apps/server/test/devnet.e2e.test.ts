@@ -136,10 +136,18 @@ const RULES: RuleTemplate[] = [
 		template: 'spending-limit',
 		name: `Hourly cap ${Date.now().toString(36)}`,
 		limits: { solana: '0.03' },
-		periodSeconds: 3600,
+		period: { kind: 'fixed', seconds: 3600 },
+	},
+	{
+		// A calendar month in UTC, with a limit this test never reaches.
+		template: 'spending-limit',
+		name: `Monthly cap ${Date.now().toString(36)}`,
+		limits: { solana: '5' },
+		period: { kind: 'calendar', unit: 'month' },
 	},
 ];
 const CAP = RULES[4].name;
+const MONTH_CAP = RULES[5].name;
 
 describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 	let org: Organization;
@@ -270,6 +278,12 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		expect(p.status).toBe('sent');
 		status = await used();
 		expect(status).toMatchObject({ spent: '0.026', left: '0.004' });
+
+		// The monthly limit counted the same payments, and ends when the UTC month does.
+		const month = (await api<{ organization: Organization }>('/state')).organization.spending.find((s) => s.ruleName === MONTH_CAP)!;
+		const now = new Date();
+		expect(month).toMatchObject({ spent: '0.026', left: '4.974', period: { kind: 'calendar', unit: 'month' } });
+		expect(month.periodEndsAt).toBe(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
 		expect(await connection.getBalance(supplier.publicKey)).toBe(0.026 * LAMPORTS_PER_SOL);
 	});
 

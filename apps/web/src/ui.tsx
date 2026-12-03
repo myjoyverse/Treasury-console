@@ -175,7 +175,9 @@ export function SpendingUsed({ status }: { status: SpendingStatus }) {
 	return (
 		<span>
 			{status.periodEndsAt === null
-				? `Nothing counted yet of ${money(status.chain, status.limit)}. The next payment starts a period of ${duration(status.periodSeconds)}.`
+				? status.period.kind === 'calendar'
+					? `Nothing counted yet this calendar ${status.period.unit}, of ${money(status.chain, status.limit)}.`
+					: `Nothing counted yet of ${money(status.chain, status.limit)}. The next payment starts a period of ${duration(status.period.seconds)}.`
 				: `${status.spent} of ${money(status.chain, status.limit)} used, ${money(status.chain, status.left)} left. The period ends ${
 						left === 'now' ? 'any moment now' : `at ${when(status.periodEndsAt)} (${left})`
 					}.`}

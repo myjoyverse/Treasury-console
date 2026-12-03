@@ -27,6 +27,69 @@ pub const OUTCOME_SPENDING_LIMIT: u8 = 4;
 pub const MIN_PERIOD_SECONDS: u32 = 60;
 pub const MAX_PERIOD_SECONDS: u32 = 30 * 24 * 60 * 60;
 
+/// Calendar periods. A `period_seconds` below the shortest length is not a
+/// length: it names a calendar period, counted in UTC. A calendar week
+/// starts on Monday.
+pub const PERIOD_CALENDAR_DAY: u32 = 1;
+pub const PERIOD_CALENDAR_WEEK: u32 = 2;
+pub const PERIOD_CALENDAR_MONTH: u32 = 3;
+
+const DAY: i64 = 86_400;
+
+/// Days since 1970-01-01 to (year, month), in the proleptic Gregorian calendar.
+fn year_month(days: i64) -> (i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month)
+}
+
+/// The first day of a month, in days since 1970-01-01.
+fn first_of_month(year: i64, month: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// When the period that contains `now` started: `now` itself for a period of
+/// fixed length, which starts with its first payment.
+pub fn period_start(period_seconds: u32, now: i64) -> i64 {
+    let day = now.div_euclid(DAY);
+    match period_seconds {
+        PERIOD_CALENDAR_DAY => day * DAY,
+        // 1970-01-01 was a Thursday: three days after a Monday.
+        PERIOD_CALENDAR_WEEK => (day - (day + 3).rem_euclid(7)) * DAY,
+        PERIOD_CALENDAR_MONTH => {
+            let (year, month) = year_month(day);
+            first_of_month(year, month) * DAY
+        }
+        _ => now,
+    }
+}
+
+/// When a period that started at `start` ends.
+pub fn period_end_from(period_seconds: u32, start: i64) -> i64 {
+    match period_seconds {
+        PERIOD_CALENDAR_DAY => start.saturating_add(DAY),
+        PERIOD_CALENDAR_WEEK => start.saturating_add(7 * DAY),
+        PERIOD_CALENDAR_MONTH => {
+            let (year, month) = year_month(start.div_euclid(DAY));
+            let (year, month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+            first_of_month(year, month) * DAY
+        }
+        seconds => start.saturating_add(seconds as i64),
+    }
+}
+
 /// The shortest and longest time lock: one minute to seven days.
 pub const MIN_DELAY_SECONDS: u32 = 60;
 pub const MAX_DELAY_SECONDS: u32 = 7 * 24 * 60 * 60;
@@ -73,8 +136,9 @@ pub fn validate(rule: &Rule, approvers: u8) -> Result<()> {
     require!(rule.chains != 0 && rule.chains < 8, TreasuryError::InvalidRule);
     if rule.outcome == OUTCOME_SPENDING_LIMIT {
         require!(rule.kind == KIND_EVERY_PAYMENT, TreasuryError::InvalidRule);
+        let calendar = rule.period_seconds >= PERIOD_CALENDAR_DAY && rule.period_seconds <= PERIOD_CALENDAR_MONTH;
         require!(
-            rule.period_seconds >= MIN_PERIOD_SECONDS && rule.period_seconds <= MAX_PERIOD_SECONDS,
+            calendar || (rule.period_seconds >= MIN_PERIOD_SECONDS && rule.period_seconds <= MAX_PERIOD_SECONDS),
             TreasuryError::InvalidRule
         );
         for chain in 0..3usize {
@@ -189,7 +253,7 @@ fn period_end(org: &Org, index: usize, chain: usize, now: i64) -> i64 {
     if org.spending[index].spent[chain] == 0 {
         return 0;
     }
-    let end = org.spending[index].started_at[chain].saturating_add(org.rules[index].period_seconds as i64);
+    let end = period_end_from(org.rules[index].period_seconds, org.spending[index].started_at[chain]);
     if now < end {
         end
     } else {
@@ -224,8 +288,8 @@ pub fn count_spending(org: &mut Org, chain: u8, amount: u128, now: i64) -> Resul
             continue;
         }
         if period_end(org, i, c, now) == 0 {
-            // A new period starts with this payment.
-            org.spending[i].started_at[c] = now;
+            // A new period: from this payment, or the calendar period it falls in.
+            org.spending[i].started_at[c] = period_start(org.rules[i].period_seconds, now);
             org.spending[i].spent[c] = 0;
         }
         org.spending[i].spent[c] = org.spending[i].spent[c]
@@ -253,4 +317,51 @@ pub fn return_spending(org: &mut Org, payment: &mut Payment) {
         }
     }
     payment.spend_mask = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seconds since 1970 for a UTC date and time of day.
+    fn at(year: i64, month: i64, day: i64, hour: i64) -> i64 {
+        (first_of_month(year, month) + day - 1) * DAY + hour * 3_600
+    }
+
+    #[test]
+    fn calendar_dates_round_trip() {
+        assert_eq!(first_of_month(1970, 1), 0);
+        assert_eq!(at(2026, 12, 3, 0), 1_796_256_000);
+        for (y, m) in [(1970, 1), (1999, 12), (2000, 2), (2024, 2), (2026, 12), (2100, 3)] {
+            let first = first_of_month(y, m);
+            assert_eq!(year_month(first), (y, m));
+            assert_eq!(year_month(first - 1), if m == 1 { (y - 1, 12) } else { (y, m - 1) });
+        }
+    }
+
+    #[test]
+    fn calendar_periods_start_and_end_on_utc_boundaries() {
+        // Thursday 3 December 2026, 15:00 UTC.
+        let now = at(2026, 12, 3, 15);
+        assert_eq!(period_start(PERIOD_CALENDAR_DAY, now), at(2026, 12, 3, 0));
+        assert_eq!(period_end_from(PERIOD_CALENDAR_DAY, at(2026, 12, 3, 0)), at(2026, 12, 4, 0));
+        // The week runs Monday 30 November to Monday 7 December.
+        assert_eq!(period_start(PERIOD_CALENDAR_WEEK, now), at(2026, 11, 30, 0));
+        assert_eq!(period_end_from(PERIOD_CALENDAR_WEEK, at(2026, 11, 30, 0)), at(2026, 12, 7, 0));
+        // A Monday at midnight starts its own week; the second before belongs to the last one.
+        assert_eq!(period_start(PERIOD_CALENDAR_WEEK, at(2026, 12, 7, 0)), at(2026, 12, 7, 0));
+        assert_eq!(period_start(PERIOD_CALENDAR_WEEK, at(2026, 12, 7, 0) - 1), at(2026, 11, 30, 0));
+        // December runs into January of the next year.
+        assert_eq!(period_start(PERIOD_CALENDAR_MONTH, now), at(2026, 12, 1, 0));
+        assert_eq!(period_end_from(PERIOD_CALENDAR_MONTH, at(2026, 12, 1, 0)), at(2027, 1, 1, 0));
+        // February in a leap year and in a common year.
+        assert_eq!(period_end_from(PERIOD_CALENDAR_MONTH, at(2024, 2, 1, 0)) - at(2024, 2, 1, 0), 29 * DAY);
+        assert_eq!(period_end_from(PERIOD_CALENDAR_MONTH, at(2026, 2, 1, 0)) - at(2026, 2, 1, 0), 28 * DAY);
+    }
+
+    #[test]
+    fn a_fixed_period_runs_from_its_first_payment() {
+        assert_eq!(period_start(3_600, 12_345), 12_345);
+        assert_eq!(period_end_from(3_600, 12_345), 15_945);
+    }
 }

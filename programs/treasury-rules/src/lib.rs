@@ -1077,7 +1077,8 @@ pub struct Rule {
     pub approvals: u8,
     /// For "time lock": how long a payment waits after its last approval.
     pub delay_seconds: u32,
-    /// For "spending limit": the length of a period.
+    /// For "spending limit": the length of a period, or 1, 2 or 3 for a
+    /// calendar day, week or month in UTC.
     pub period_seconds: u32,
     /// For "amount above": the limit per chain, in lamports, wei and
     /// satoshis. For "spending limit": the most that can be spent per period.
@@ -1089,7 +1090,8 @@ pub struct Rule {
 /// the first payment counted in it.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Default, InitSpace)]
 pub struct SpendingWindow {
-    /// When the current period started.
+    /// When the current period started: at its first payment, or at the
+    /// start of the calendar period.
     pub started_at: [i64; 3],
     /// What the period has counted so far. Zero means no period is running.
     pub spent: [u128; 3],
