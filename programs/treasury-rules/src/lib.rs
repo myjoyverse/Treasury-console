@@ -87,8 +87,11 @@ pub const NO_TIME_LOCK: u8 = 255;
 
 /// The Ethereum fee cap: max_fee_per_gas * gas_limit, in wei (0.005 ETH).
 pub const ETH_FEE_CAP_WEI: u128 = 5_000_000_000_000_000;
-/// A plain ETH transfer uses exactly 21,000 gas.
-pub const ETH_TRANSFER_GAS: u64 = 21_000;
+/// The most gas a transfer may be given. What a transfer needs depends on
+/// the network's current gas schedule and on whether the recipient's account
+/// already exists, so the backend estimates it. The fee cap above still bounds
+/// the total fee, whatever the gas limit.
+pub const ETH_MAX_GAS: u64 = 500_000;
 /// The Bitcoin fee cap, in satoshis.
 pub const BTC_FEE_CAP_SATS: u64 = 50_000;
 /// Change below this is given to the fee instead of creating a dust output.
@@ -366,7 +369,10 @@ pub mod treasury_rules {
             }
             CHAIN_ETHEREUM => {
                 require!(wallet.kind == WALLET_KIND_SECP256K1, TreasuryError::WrongChain);
-                require!(args.eth_gas_limit == ETH_TRANSFER_GAS, TreasuryError::FeeTooHigh);
+                require!(
+                    args.eth_gas_limit > 0 && args.eth_gas_limit <= ETH_MAX_GAS,
+                    TreasuryError::FeeTooHigh
+                );
                 require!(
                     args.eth_max_priority_fee_per_gas <= args.eth_max_fee_per_gas,
                     TreasuryError::FeeTooHigh

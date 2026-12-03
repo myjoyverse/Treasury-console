@@ -769,6 +769,26 @@ fn too_high_fees_are_refused() {
         propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).map(|_| ()),
         err_code(tr::TreasuryError::FeeTooHigh),
     );
+    // The gas limit is bounded, and the fee cap counts the whole gas limit:
+    // 250,000 gas at 30 gwei is 0.0075 ETH, over the 0.005 ETH cap.
+    for gas in [0, tr::ETH_MAX_GAS + 1, 250_000] {
+        let mut args = propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, 1000);
+        args.eth_gas_limit = gas;
+        expect_error(
+            propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).map(|_| ()),
+            err_code(tr::TreasuryError::FeeTooHigh),
+        );
+    }
+    // A transfer that needs more gas than the old fixed 21,000 is accepted
+    // while its whole fee stays under the cap.
+    let mut args = propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, 1000);
+    args.eth_gas_limit = 250_000;
+    args.eth_max_fee_per_gas = 10_000_000_000;
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.eth_gas_limit, 250_000);
+
     let mut args = propose_args(tr::CHAIN_BITCOIN, &btc_recipient_script(), 10_000);
     args.btc_fee = 60_000;
     expect_error(

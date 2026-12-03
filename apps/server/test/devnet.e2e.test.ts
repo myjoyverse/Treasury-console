@@ -5,7 +5,8 @@
  *
  *   npm run test:devnet -w @treasury/server
  *
- * Solana only: Ethereum and Bitcoin payments need faucet coins first.
+ * Solana always runs. Ethereum and Bitcoin run when the treasury holds
+ * faucet coins on that network, and are skipped otherwise.
  * The organization is created once and reused, because each wallet can
  * belong to one organization. The test's admin key is kept in
  * state/e2e-admin.json.
@@ -14,9 +15,10 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { p256 } from '@noble/curves/nist.js';
+import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Connection, Keypair, LAMPORTS_PER_SOL, Transaction } from '@solana/web3.js';
-import type { HistoryEntry, Organization, Payment, PaymentDraft, RuleTemplate } from '@treasury/core';
+import { type Balance, bitcoin as btc, type Chain, ethereum as eth, type HistoryEntry, type Organization, type Payment, type PaymentDraft, type RuleTemplate, toBaseUnits } from '@treasury/core';
 import { describe, expect, it } from 'vitest';
 
 import { env, readKeypair, STATE_DIR, writeKeypair } from '../src/config.ts';
@@ -50,6 +52,38 @@ if (!existsSync(adminPath)) writeKeypair(adminPath, Keypair.generate());
 const admin = readKeypair(adminPath);
 const supplier = Keypair.generate();
 const approverPasskey = p256.utils.randomSecretKey();
+// Fresh addresses to pay on the other two networks.
+const ethSupplier = eth.ethereumAddress(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true));
+const ethStranger = eth.ethereumAddress(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true));
+const btcSupplier = btc.bitcoinAddress(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true));
+const btcStranger = btc.bitcoinAddress(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true));
+
+/** What an address has received, in the network's smallest unit, including transfers not yet in a block. */
+async function received(chain: 'ethereum' | 'bitcoin', address: string): Promise<bigint> {
+	if (chain === 'ethereum') {
+		const res = await fetch(e.sepoliaRpc, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [address, 'latest'] }),
+		});
+		return BigInt(((await res.json()) as { result: string }).result);
+	}
+	const stats = (await (await fetch(`${e.mempoolApi}/address/${address}`)).json()) as {
+		chain_stats: { funded_txo_sum: number };
+		mempool_stats: { funded_txo_sum: number };
+	};
+	return BigInt(stats.chain_stats.funded_txo_sum + stats.mempool_stats.funded_txo_sum);
+}
+
+async function waitReceived(chain: 'ethereum' | 'bitcoin', address: string, amount: string) {
+	const want = toBaseUnits(chain, amount);
+	const until = Date.now() + 3 * 60_000;
+	for (;;) {
+		const got = await received(chain, address);
+		if (got >= want || Date.now() > until) return expect(got).toBe(want);
+		await new Promise((r) => setTimeout(r, 5000));
+	}
+}
 
 /** What the phone does: sign a WebAuthn assertion over the payment's challenge. */
 async function passkeyAct(paymentId: string, memberIndex: number, action: 'approve' | 'reject' | 'cancel') {
@@ -131,7 +165,11 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		await act(admin, '/prepare/rules', { admin: admin.publicKey.toBase58(), rules: RULES });
 		await act(admin, '/prepare/recipients', {
 			admin: admin.publicKey.toBase58(),
-			recipients: [{ chain: 'solana', address: supplier.publicKey.toBase58(), name: 'Acme Supplies' }],
+			recipients: [
+				{ chain: 'solana', address: supplier.publicKey.toBase58(), name: 'Acme Supplies' },
+				{ chain: 'ethereum', address: ethSupplier, name: 'Acme Supplies (ETH)' },
+				{ chain: 'bitcoin', address: btcSupplier, name: 'Acme Supplies (BTC)' },
+			],
 		});
 
 		// The approver registers a passkey on their phone; the admin accepts it.
@@ -246,6 +284,50 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		expect(p.status).toBe('blocked');
 		expect(p.decision.ruleName).toBe('Only pay approved suppliers');
 	});
+
+	// The same three flows on the other two networks, when the treasury holds
+	// faucet coins there. `small` is under every threshold; `large` is over
+	// the approval threshold and the time lock.
+	const others: { chain: 'ethereum' | 'bitcoin'; to: string; stranger: string; small: string; large: string; total: string }[] = [
+		{ chain: 'ethereum', to: ethSupplier, stranger: ethStranger, small: '0.0005', large: '0.011', total: '0.0115' },
+		{ chain: 'bitcoin', to: btcSupplier, stranger: btcStranger, small: '0.00003', large: '0.00011', total: '0.00014' },
+	];
+	for (const o of others) {
+		it(`sends, holds and blocks payments on ${o.chain}, when the treasury has coins there`, async (ctx) => {
+			const balance = (await api<Balance[]>('/balances')).find((b) => b.chain === (o.chain as Chain))!;
+			if (!balance.amount || Number(balance.amount) === 0) return ctx.skip();
+
+			// Allowed: sent at once, and it arrives.
+			let id = await pay({ chain: o.chain, to: o.to, amount: o.small, memo: 'Allowed' });
+			let p = await waitFor(id, (x) => x.status === 'sent' || x.status === 'failed');
+			expect(p.error).toBeNull();
+			expect(p.status).toBe('sent');
+			expect(p.txid).toBeTruthy();
+			await waitReceived(o.chain, o.to, o.small);
+
+			// Held: a second approval by passkey, then the time lock, then sent.
+			id = await pay({ chain: o.chain, to: o.to, amount: o.large, memo: 'Held' });
+			p = await waitFor(id, () => true);
+			expect(p.status).toBe('needs-approval');
+			expect(p.decision.timeLock?.seconds).toBe(60);
+			await passkeyAct(id, 1, 'approve');
+			p = await waitFor(id, () => true);
+			expect(p.status).toBe('waiting');
+			const releaseAt = p.releaseAt!;
+			p = await waitFor(id, (x) => x.status === 'sent' || x.status === 'failed');
+			expect(p.error).toBeNull();
+			expect(p.status).toBe('sent');
+			expect(Date.now()).toBeGreaterThanOrEqual(releaseAt);
+			await waitReceived(o.chain, o.to, o.total);
+
+			// Blocked: an address that is not on the list. Nothing is sent.
+			id = await pay({ chain: o.chain, to: o.stranger, amount: o.small, memo: 'Blocked' });
+			p = await waitFor(id, () => true);
+			expect(p.status).toBe('blocked');
+			expect(p.decision.ruleName).toBe('Only pay approved suppliers');
+			expect(await received(o.chain, o.stranger)).toBe(0n);
+		});
+	}
 
 	it('shows every rule, change and approval in the history', async () => {
 		const history = await api<HistoryEntry[]>('/history');

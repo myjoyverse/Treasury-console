@@ -39,10 +39,19 @@ import { accountData, confirm, send } from './solana.ts';
 
 const SIGNATURE_VOUCHER_DIGEST_OFFSET = 34;
 
+/** A transfer the network put in a block and rejected. Sending it again cannot help. */
+class Rejected extends Error {
+	constructor(readonly txid: string) {
+		super('The Ethereum network rejected the transfer, so the coins did not move. The network fee was still charged.');
+	}
+}
+
 interface SentRecord {
 	txid: string | null;
 	error: string | null;
 	attempts: number;
+	/** The transfer the network rejected, when that is why it failed. */
+	rejectedTxid?: string;
 	/** When it was sent, in milliseconds. */
 	at?: number;
 }
@@ -193,6 +202,7 @@ export class Treasury {
 			} else if (s?.error && s.attempts >= 3) {
 				p.status = 'failed';
 				p.error = s.error;
+				if (s.rejectedTxid) p.explorerUrl = eth.ethExplorerUrl(s.rejectedTxid);
 			} else if (s?.error) {
 				p.error = s.error;
 			}
@@ -381,12 +391,21 @@ export class Treasury {
 		let btcFee;
 		if (draft.chain === 'ethereum') {
 			const fees = await data.ethFees(this.e.sepoliaRpc);
-			const cap = 5_000_000_000_000_000n / eth.ETH_TRANSFER_GAS;
+			const from = eth.ethereumAddress(Uint8Array.from(this.dWallet('SECP256K1').dWallet.publicKey));
+			let gasLimit: bigint;
+			try {
+				gasLimit = await data.ethTransferGas(this.e.sepoliaRpc, from, draft.to.trim(), amount);
+			} catch (err) {
+				// The network refuses to estimate a transfer the wallet cannot afford.
+				throw new Error(/insufficient funds/i.test((err as Error).message) ? 'The treasury does not hold enough ETH for this payment and its network fee.' : (err as Error).message);
+			}
+			if (gasLimit > eth.ETH_MAX_GAS) throw new Error('This transfer needs more network fee units than the rules allow.');
+			const cap = eth.ETH_FEE_CAP_WEI / gasLimit;
 			ethArgs = {
 				chainId: eth.SEPOLIA_CHAIN_ID,
 				maxPriorityFeePerGas: fees.maxPriorityFeePerGas < cap ? fees.maxPriorityFeePerGas : cap,
 				maxFeePerGas: fees.maxFeePerGas < cap ? fees.maxFeePerGas : cap,
-				gasLimit: eth.ETH_TRANSFER_GAS,
+				gasLimit,
 			};
 		}
 		if (draft.chain === 'bitcoin') {
@@ -466,7 +485,10 @@ export class Treasury {
 					// The network's clock can trail ours by a few seconds: try again next round.
 					if (message.includes('TimeLocked')) continue;
 					console.error(`payment ${id}:`, err);
-					sent[id] = { txid: null, error: message.split('\n')[0], attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
+					sent[id] =
+						err instanceof Rejected
+							? { txid: null, error: message, attempts: 3, rejectedTxid: err.txid, at: Date.now() }
+							: { txid: null, error: message.split('\n')[0], attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
 				}
 				writeJson(paths.sent, sent);
 			}
@@ -546,7 +568,15 @@ export class Treasury {
 			messages = [eth.ethTransferMessage(tx)];
 			assemble = ([s]) => {
 				const raw = eth.ethSignedTransaction(tx, s);
-				return { raw, send: () => data.ethBroadcast(this.e.sepoliaRpc, raw) };
+				return {
+					raw,
+					send: async () => {
+						const hash = await data.ethBroadcast(this.e.sepoliaRpc, raw);
+						// In a block but reverted: the coins did not move, and the network keeps the fee.
+						if ((await data.ethSucceeded(this.e.sepoliaRpc, hash)) === false) throw new Rejected(hash);
+						return hash;
+					},
+				};
 			};
 		} else {
 			const inputs: btc.BtcInput[] = p.btc_inputs.slice(0, p.btc_input_count).map((i: { txid: number[]; vout: number; value: { toString(): string } }) => ({

@@ -239,8 +239,9 @@ npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w
 The devnet test creates an organization (or reuses it), sets the rules with a
 1-minute time lock, sends an allowed payment, approves a held one with a
 simulated passkey and checks it waits out the lock before it is sent, cancels
-one during its wait, runs into an hourly spending limit, and checks a blocked one and the history. It uses Solana only, because Ethereum and
-Bitcoin need faucet coins first.
+one during its wait, runs into an hourly spending limit, and checks a blocked one and the history. Solana always runs. The same allowed, held and blocked payments also run on
+Ethereum and Bitcoin when the treasury holds faucet coins there, and are
+skipped otherwise.
 
 ## How it fits together
 
@@ -270,5 +271,9 @@ phone (passkey) ──┘                       └── ika devnet pre-alpha �
 - One organization per setup; each wallet can belong to one organization.
 - Native coins only (SOL, ETH, BTC). Limits are in coin units.
 - Bitcoin payments use at most four of the wallet's coins.
+- An Ethereum transfer that the network puts in a block and rejects shows as
+  failed, with a link to it. The coins stay in the treasury; the network keeps
+  the fee. Bitcoin and Ethereum payments show as sent once the network accepts
+  them, before they are in a block.
 - Network fees are capped (0.005 ETH, 50,000 satoshis); while fees are higher,
   payment requests on that network are refused.
