@@ -229,6 +229,43 @@ asks for.
 - Changing the person on a spending limit starts it from zero: one person's
   total is never handed to another.
 
+### Limits in dollars
+
+The two limits can be counted in **US dollars** where they are otherwise in
+each coin's own unit. Pick "US dollars" at the end of the rule's sentence and
+fill in a dollar amount per network. Switching the unit clears the amounts,
+so that 10 SOL never turns into 10 dollars by itself.
+
+How a payment gets its dollar value:
+
+- The price comes from Pyth, a network that publishes signed prices. Pyth
+  keeps a price for SOL, ETH and BTC in accounts on Solana devnet.
+- When a payment is requested, the console hands the coin's price account to
+  the rules program. The program accepts it only if Pyth's own program owns
+  the account, the price is marked fully verified, and it is the price of
+  the right coin. The console cannot make up a price.
+- The payment is valued once, at that moment, on the high side of the range
+  Pyth states for the price. Later price changes do not change what a
+  spending limit counted, and a cancelled payment gives back exactly the
+  dollars counted for it.
+- **A price over 10 minutes old is not used: the payment is blocked**, and
+  its page says so. The Rules page shows each price and its age.
+
+What to know before relying on it:
+
+- The limit is only as correct as the price. This prototype reads one price
+  source and does no checks of its own on it.
+- On devnet, Pyth updated the SOL and BTC prices every minute or so when
+  this was written (December 2026), and the ETH price was hours old. Until
+  that changes, payments on Ethereum under a dollar limit are blocked.
+  Limits in ETH are not affected.
+- Each network still has its own total. A dollar limit of $1,000 a day on
+  Solana and on Ethereum allows $2,000 a day in all.
+- The second-approval and waiting rules stay in coin units.
+- Not built: fetching a newer price from Pyth and placing it on devnet when
+  the one there is old. Pyth's price service needs an API key for that since
+  August 2026.
+
 ### Freeze
 
 On the Overview, **Freeze all payments** stops every outgoing payment at once,
@@ -258,7 +295,7 @@ wallet.
 ## Tests
 
 ```sh
-npm run test:program   # the rules program: 41 offline tests, including one per rule flow, the time lock, the spending limit and limits for one person
+npm run test:program   # the rules program: 49 offline tests, including one per rule flow, the time lock, the spending limit, limits for one person and limits in dollars
 npm test               # shared code: the exact bytes each network signs
 npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
 ```
@@ -266,9 +303,9 @@ npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w
 The devnet test creates an organization (or reuses it), sets the rules with a
 1-minute time lock, sends an allowed payment, approves a held one with a
 simulated passkey and checks it waits out the lock before it is sent, cancels
-one during its wait, runs into an hourly spending limit, checks that one person's limits leave the other person alone, and checks a blocked one and the history. Solana always runs. The same allowed, held and blocked payments also run on
-Ethereum and Bitcoin when the treasury holds faucet coins there, and are
-skipped otherwise.
+one during its wait, runs into an hourly spending limit, checks that one person's limits leave the other person alone, checks a blocked one, sets limits in dollars and runs into them with Pyth's live SOL price, and checks the history. Solana always runs. The same allowed, held and blocked payments also run on
+Ethereum and Bitcoin when the treasury holds enough faucet coins there
+(about 0.014 ETH and 0.00017 BTC), and are skipped otherwise.
 
 ## How it fits together
 
@@ -296,7 +333,8 @@ phone (passkey) ──┘                       └── ika devnet pre-alpha �
 - Not secure: the ika pre-alpha can sign anything, the backend holds the test
   keys, and whoever holds the backend's key can replace the rules program.
 - One organization per setup; each wallet can belong to one organization.
-- Native coins only (SOL, ETH, BTC). Limits are in coin units.
+- Native coins only (SOL, ETH, BTC). Limits are in coin units or in dollars;
+  dollar limits depend on one price source (see Limits in dollars).
 - Bitcoin payments use at most four of the wallet's coins.
 - An Ethereum transfer that the network puts in a block and rejects shows as
   failed, with a link to it. The coins stay in the treasury; the network keeps

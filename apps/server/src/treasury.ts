@@ -14,6 +14,8 @@ import {
 	bitcoin as btc,
 	type Balance,
 	CHAIN_BY_INDEX,
+	CHAINS,
+	type CoinPrice,
 	type Chain,
 	ethereum as eth,
 	fromBaseUnits,
@@ -24,6 +26,7 @@ import {
 	type PaymentDraft,
 	program as P,
 	type RuleDecision,
+	type RuleTemplate,
 	solana as sol,
 	SYMBOL,
 	toBaseUnits,
@@ -268,12 +271,38 @@ export class Treasury {
 		return out.sort((a, b) => b.at - a.at);
 	}
 
+	/**
+	 * The coin's dollar price from the account Pyth keeps on devnet, read
+	 * the way the rules program reads it. Null when there is none.
+	 */
+	async pythPrice(chain: Chain): Promise<P.PythPrice | null> {
+		const info = await this.connection.getAccountInfo(P.pythPriceAccount(chain), 'confirmed');
+		return info ? P.decodePythPrice(chain, info.owner, info.data) : null;
+	}
+
+	/** Each coin's dollar price as dollar limits would use it right now. */
+	async coinPrices(): Promise<CoinPrice[]> {
+		const out: CoinPrice[] = [];
+		for (const chain of CHAINS) {
+			const price = await this.pythPrice(chain);
+			if (!price) continue;
+			out.push({
+				chain,
+				usd: P.priceInDollars(price),
+				publishedAt: price.publishedAt * 1000,
+				fresh: P.priceIsFresh(price, Math.floor(Date.now() / 1000)),
+			});
+		}
+		return out;
+	}
+
 	/** What the rules would decide if the member with this key asked for the payment. */
 	async checkPayment(draft: PaymentDraft, memberKey: string | null): Promise<RuleDecision> {
 		const org = await this.organization();
 		if (!org) throw new Error('Create the organization first');
 		const member = org.members.find((m) => m.key === memberKey);
-		return P.previewDecision(org, member?.index ?? null, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount));
+		const price = P.needsPrice(org.rules, draft.chain) ? await this.pythPrice(draft.chain) : null;
+		return P.previewDecision(org, member?.index ?? null, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount), Date.now(), price);
 	}
 
 	// ── Member actions: prepare, the member signs, then submit ──
@@ -414,7 +443,12 @@ export class Treasury {
 			const rate = await data.btcFeeRate(this.e.mempoolApi);
 			btcFee = BigInt(Math.min(50_000, rate * data.btcVbytes(2)));
 		}
+		// A limit in dollars needs the coin's price. The rules program checks
+		// that it is Pyth's and recent; an old one blocks the payment.
+		const rules: RuleTemplate[] = org.rules.slice(0, org.rule_count).map(P.ruleFromProgram);
+		const price = P.needsPrice(rules, draft.chain) && (await this.pythPrice(draft.chain)) ? P.pythPriceAccount(draft.chain) : undefined;
 		const { payment, instruction } = P.ix.proposePayment(this.programId, {
+			price,
 			org: address,
 			paymentIndex: BigInt(org.payment_count.toString()),
 			wallet,

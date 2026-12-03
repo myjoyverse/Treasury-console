@@ -12,6 +12,7 @@ import {
 	type ApprovedRecipient,
 	type Approval,
 	type Balance,
+	type CoinPrice,
 	type HistoryEntry,
 	type NewMember,
 	type Organization,
@@ -184,6 +185,7 @@ class PrototypeRules implements TreasuryRules {
 	getBalances = () => api<Balance[]>('/balances');
 	listPayments = () => api<Payment[]>('/payments');
 	getHistory = () => api<HistoryEntry[]>('/history');
+	getCoinPrices = () => api<CoinPrice[]>('/coin-prices');
 
 	checkPayment = (draft: PaymentDraft) => api<RuleDecision>('/check', { member: this.me.publicKey.toBase58(), draft });
 

@@ -6,8 +6,10 @@ import { approxUsd, usePrices } from '../prices.ts';
 import { rules } from '../rules.ts';
 import {
 	chainName,
+	dollars,
 	duration,
 	ErrorNote,
+	limitMoney,
 	Link,
 	money,
 	navigate,
@@ -177,8 +179,13 @@ function NewPayment({ onSent }: { onSent: () => Promise<void> }) {
 					{preview.spendingLimit && (
 						<div className="small">
 							{preview.spendingLimit.periodEndsAt === null
-								? `The limit for a whole period is ${money(draft.chain, preview.spendingLimit.left)}.`
-								: `${Number(preview.spendingLimit.left) > 0 ? `Only ${money(draft.chain, preview.spendingLimit.left)} is` : 'Nothing is'} left in this period, which ends at ${when(preview.spendingLimit.periodEndsAt)}.`}
+								? `The limit for a whole period is ${limitMoney(preview.spendingLimit.unit, draft.chain, preview.spendingLimit.left)}.`
+								: `${Number(preview.spendingLimit.left) > 0 ? `Only ${limitMoney(preview.spendingLimit.unit, draft.chain, preview.spendingLimit.left)} is` : 'Nothing is'} left in this period, which ends at ${when(preview.spendingLimit.periodEndsAt)}.`}
+						</div>
+					)}
+					{preview.noPrice && (
+						<div className="small">
+							This limit is in dollars, and there is no {SYMBOL[draft.chain]} price from the last 10 minutes to value the payment with.
 						</div>
 					)}
 					{preview.timeLock && (
@@ -354,11 +361,13 @@ function BlockedSlip({ payment: p }: { payment: Payment }) {
 	const leftNow = today && today.periodEndsAt !== null && today.periodEndsAt === limit?.periodEndsAt ? today.left : null;
 	const next = frozen
 		? 'An admin froze all payments. Once they unfreeze, request the payment again.'
+		: p.decision.noPrice
+			? `Request the payment again once there is a recent ${SYMBOL[p.chain]} price: the Rules page shows how old the latest one is. An admin can also change the limit to an amount in ${SYMBOL[p.chain]}, which needs no price.`
 		: limit
 			? limit.periodEndsAt === null
-				? `This payment alone is more than the limit for a whole period (${money(p.chain, limit.left)}). Split it over several periods, or ask an admin whether the limit should change.`
+				? `This payment alone is more than the limit for a whole period (${limitMoney(limit.unit, p.chain, limit.left)}). Split it over several periods, or ask an admin whether the limit should change.`
 				: limit.periodEndsAt > Date.now()
-					? `${Number(leftNow ?? limit.left) > 0 ? `Request ${money(p.chain, leftNow ?? limit.left)} or less now, or request` : 'The limit for this period is used up. Request'} the payment again after the period ends at ${when(limit.periodEndsAt)}. An admin can also change the limit.`
+					? `${Number(leftNow ?? limit.left) > 0 ? `Request ${limit.unit === 'usd' ? `a payment worth ${dollars(leftNow ?? limit.left)}` : money(p.chain, leftNow ?? limit.left)} or less now, or request` : 'The limit for this period is used up. Request'} the payment again after the period ends at ${when(limit.periodEndsAt)}. An admin can also change the limit.`
 					: 'The period this payment was counted against has ended. Request the payment again.'
 		: rule?.template === 'approved-recipients-only'
 			? 'Ask an admin to add this recipient to the approved list on the Rules page, then request the payment again.'
@@ -377,7 +386,9 @@ function BlockedSlip({ payment: p }: { payment: Payment }) {
 					: `This rule${p.decision.ruleIndex !== null ? ` (number ${p.decision.ruleIndex + 1} on the Rules page)` : ''} stopped the payment the moment it was requested.`}
 				{limit &&
 					limit.periodEndsAt !== null &&
-					` It would have taken the total paid out in the period over the limit: ${money(p.chain, limit.left)} was left at that moment.`}
+					` It would have taken the total paid out in the period over the limit: ${limitMoney(limit.unit, p.chain, limit.left)} was left at that moment.`}
+				{p.decision.noPrice &&
+					` The rule's limit is in dollars. There was no ${SYMBOL[p.chain]} price from the last 10 minutes, so the payment could not be valued.`}
 			</p>
 			<Details payment={p} />
 			<div className="next">

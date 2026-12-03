@@ -18,6 +18,7 @@ const used = (spent: string, left: string, periodEndsAt: number | null): Spendin
 	ruleIndex: 2,
 	ruleName: 'At most 3 SOL a day',
 	member: null,
+	unit: 'coin',
 	chain: 'solana',
 	limit: '3',
 	spent,
@@ -60,7 +61,8 @@ describe('spending limit', () => {
 			ruleIndex: 2,
 			approvalsNeeded: 0,
 			timeLock: null,
-			spendingLimit: { left: '0.3', periodEndsAt: NOW + 3_600_000 },
+			spendingLimit: { left: '0.3', unit: 'coin', periodEndsAt: NOW + 3_600_000 },
+			noPrice: false,
 		});
 	});
 
@@ -105,6 +107,7 @@ describe('limits for one person', () => {
 		ruleIndex: 1,
 		ruleName: 'Sam: 2 SOL a week',
 		member: 1,
+		unit: 'coin',
 		chain: 'solana',
 		limit: '2',
 		spent,
@@ -138,5 +141,94 @@ describe('limits for one person', () => {
 		expect(P.previewDecision(o, 1, 'solana', supplier, sol(0.5), NOW)).toMatchObject({ outcome: 'allow' });
 		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.8), NOW)).toMatchObject({ outcome: 'allow' });
 		expect(P.previewDecision(o, null, 'solana', supplier, sol(0.8), NOW)).toMatchObject({ outcome: 'allow' });
+	});
+});
+
+describe('limits in dollars', () => {
+	const inDollars: RuleTemplate[] = [
+		{ template: 'per-payment-limit', name: 'No payment over $50', limits: { solana: '50', ethereum: '99.5' }, unit: 'usd' },
+		{ template: 'spending-limit', name: 'At most $100 a day', limits: { solana: '100' }, period: { kind: 'calendar', unit: 'day' }, unit: 'usd' },
+	];
+	const daily = (spent: string, left: string): SpendingStatus => ({
+		ruleIndex: 1,
+		ruleName: 'At most $100 a day',
+		member: null,
+		chain: 'solana',
+		unit: 'usd',
+		limit: '100',
+		spent,
+		left,
+		period: { kind: 'calendar', unit: 'day' },
+		periodEndsAt: NOW + 3_600_000,
+	});
+	const team = (spending: SpendingStatus[]) => ({ frozen: false, rules: inDollars, recipients: [], spending }) as unknown as Organization;
+	// $100 a coin, published 30 seconds before NOW.
+	const at100 = { price: 10_000_000_000n, exponent: -8, publishedAt: NOW / 1000 - 30 };
+
+	it('round-trips, storing dollars in millionths and marking the unit', () => {
+		for (const rule of inDollars) expect(P.ruleFromProgram(P.ruleToProgram(rule))).toEqual(rule);
+		const p = P.ruleToProgram(inDollars[0]);
+		expect(p.delay_seconds).toBe(1);
+		expect(p.limits.map(String)).toEqual(['50000000', '99500000', '0']);
+		expect(P.ruleToProgram(rules[2]).delay_seconds).toBe(0);
+	});
+
+	it('values a payment the way the rules program does, rounding up', () => {
+		const price = { price: 6_495_016_027n, exponent: -8, publishedAt: 0 };
+		expect(P.dollarsFor('solana', 500_000_000n, price)).toBe(32_475_081n);
+		expect(P.dollarsFor('ethereum', 10n ** 16n, { ...price, price: 200_000_000_000n })).toBe(20_000_000n);
+		expect(P.dollarsFor('bitcoin', 100_000n, { price: 5_325_450n, exponent: -2, publishedAt: 0 })).toBe(53_254_500n);
+		expect(P.dollarsFor('solana', 1n, price)).toBe(1n);
+	});
+
+	it('reads a real devnet price account, and nothing that is not one', () => {
+		const data = Buffer.from(
+			'22f123639d7ef4cd60314704340deddf371fd42472148f248e9d1a6d1a5eb2ac3acd8b7fd5d6b24301ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d5b14228301000000c6342c0000000000f8ffffffcb46116b00000000ca46116b000000000864aa88010000004d9f34000000000092d9871f0000000000',
+			'hex',
+		);
+		const price = P.decodePythPrice('solana', P.PYTH_RECEIVER, data)!;
+		expect(price).toEqual({ price: 6_495_016_027n + 2_897_094n, exponent: -8, publishedAt: 1_796_294_347 });
+		expect(P.priceInDollars(price)).toBeCloseTo(64.979, 2);
+		expect(P.priceIsFresh(price, 1_796_294_347 + 600)).toBe(true);
+		expect(P.priceIsFresh(price, 1_796_294_347 + 601)).toBe(false);
+		expect(P.decodePythPrice('ethereum', P.PYTH_RECEIVER, data)).toBeNull();
+		expect(P.decodePythPrice('solana', Keypair.generate().publicKey, data)).toBeNull();
+		expect(P.pythPriceAccount('solana').toBase58()).toBe('7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE');
+		expect(P.pythPriceAccount('ethereum').toBase58()).toBe('42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC');
+		expect(P.pythPriceAccount('bitcoin').toBase58()).toBe('4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo');
+	});
+
+	it('blocks over the dollar limit, and blocks everything without a recent price', () => {
+		const o = team([]);
+		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.4), NOW, at100)).toMatchObject({ outcome: 'allow', noPrice: false });
+		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.6), NOW, at100)).toMatchObject({
+			outcome: 'block',
+			ruleName: 'No payment over $50',
+			noPrice: false,
+		});
+		// No price, or one that is 11 minutes old.
+		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.01), NOW, null)).toMatchObject({
+			outcome: 'block',
+			ruleName: 'No payment over $50',
+			noPrice: true,
+		});
+		const old = { ...at100, publishedAt: NOW / 1000 - 660 };
+		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.01), NOW, old)).toMatchObject({ outcome: 'block', noPrice: true });
+		// Bitcoin has no dollar limit here, so it needs no price.
+		expect(P.previewDecision(o, 0, 'bitcoin', 'tb1q4xxgu8w8kfe3xylycrmyustrp56f9ausnnry07', 1000n, NOW, null)).toMatchObject({ outcome: 'allow' });
+	});
+
+	it('adds up dollars for a spending limit', () => {
+		const o = team([daily('70', '30')]);
+		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.3), NOW, at100)).toMatchObject({ outcome: 'allow' });
+		expect(P.previewDecision(o, 0, 'solana', supplier, sol(0.31), NOW, at100)).toEqual({
+			outcome: 'block',
+			ruleName: 'At most $100 a day',
+			ruleIndex: 1,
+			approvalsNeeded: 0,
+			timeLock: null,
+			spendingLimit: { left: '30', unit: 'usd', periodEndsAt: NOW + 3_600_000 },
+			noPrice: false,
+		});
 	});
 });

@@ -17,6 +17,7 @@ import type {
 	ApprovedRecipient,
 	Chain,
 	HistoryEntry,
+	LimitUnit,
 	Member,
 	Organization,
 	Outcome,
@@ -29,7 +30,8 @@ import type {
 	SpendingStatus,
 	Wallet,
 } from './types.ts';
-import { CHAIN_BY_INDEX, CHAIN_INDEX, fromBaseUnits, SYMBOL, toBaseUnits } from './units.ts';
+import { PRICE_MAX_AGE_SECONDS } from './types.ts';
+import { CHAIN_BY_INDEX, CHAIN_INDEX, DECIMALS, fromBaseUnits, fromDollarUnits, SYMBOL, toBaseUnits, toDollarUnits } from './units.ts';
 
 export const idl = idlJson as Idl;
 export const coder = new BorshCoder(idl);
@@ -132,14 +134,103 @@ function chainsOf(mask: number): Chain[] {
 	return CHAIN_BY_INDEX.filter((_, i) => mask & (1 << i));
 }
 
-function limitsToBase(limits: Partial<Record<Chain, string>>): BN[] {
-	return CHAIN_BY_INDEX.map((c) => new BN((limits[c] ? toBaseUnits(c, limits[c]!) : 0n).toString()));
+/** An amount in a limit's unit, as the rules program stores it. */
+function toUnits(unit: LimitUnit, chain: Chain, amount: string): bigint {
+	return unit === 'usd' ? toDollarUnits(amount) : toBaseUnits(chain, amount);
 }
 
-function limitsFromBase(mask: number, limits: BN[]): Partial<Record<Chain, string>> {
+function fromUnits(unit: LimitUnit, chain: Chain, value: bigint): string {
+	return unit === 'usd' ? fromDollarUnits(value) : fromBaseUnits(chain, value);
+}
+
+function limitsToBase(limits: Partial<Record<Chain, string>>, unit: LimitUnit = 'coin'): BN[] {
+	return CHAIN_BY_INDEX.map((c) => new BN((limits[c] ? toUnits(unit, c, limits[c]!) : 0n).toString()));
+}
+
+function limitsFromBase(mask: number, limits: BN[], unit: LimitUnit = 'coin'): Partial<Record<Chain, string>> {
 	const out: Partial<Record<Chain, string>> = {};
-	chainsOf(mask).forEach((c) => (out[c] = fromBaseUnits(c, BigInt(limits[CHAIN_INDEX[c]].toString()))));
+	chainsOf(mask).forEach((c) => (out[c] = fromUnits(unit, c, BigInt(limits[CHAIN_INDEX[c]].toString()))));
 	return out;
+}
+
+/**
+ * A limit in dollars is marked with 1 in the rule's delay number, which
+ * limits do not otherwise use.
+ */
+const UNIT_DOLLARS = 1;
+
+function unitFromProgram(delaySeconds: number): { unit?: 'usd' } {
+	return delaySeconds === UNIT_DOLLARS ? { unit: 'usd' } : {};
+}
+
+// ── Dollar prices (Pyth) ──
+
+/** Pyth's receiver program owns every price account the rules program accepts. */
+export const PYTH_RECEIVER = new PublicKey('rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ');
+/** Pyth's program whose price accounts Pyth itself keeps up to date. */
+export const PYTH_PUSH_ORACLE = new PublicKey('pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT');
+/** Pyth's ids for the dollar price of each chain's coin. */
+export const PYTH_PRICE_ID: Record<Chain, string> = {
+	solana: 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d',
+	ethereum: 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace',
+	bitcoin: 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43',
+};
+
+/** The price account Pyth keeps up to date for a chain's coin. */
+export function pythPriceAccount(chain: Chain): PublicKey {
+	const shard = Buffer.alloc(2);
+	return PublicKey.findProgramAddressSync([shard, Buffer.from(PYTH_PRICE_ID[chain], 'hex')], PYTH_PUSH_ORACLE)[0];
+}
+
+/** A price as the rules program reads it: a coin costs `price * 10^exponent` dollars. */
+export interface PythPrice {
+	/** The price plus its stated error: limits value payments on the high side. */
+	price: bigint;
+	exponent: number;
+	/** When it was published, in seconds. */
+	publishedAt: number;
+}
+
+const PRICE_ACCOUNT_TAG = [34, 241, 35, 99, 157, 126, 244, 205];
+
+/**
+ * Read a Pyth price account the way the rules program does. Returns null
+ * when it is not a fully verified price for this chain's coin.
+ */
+export function decodePythPrice(chain: Chain, owner: PublicKey, data: Uint8Array): PythPrice | null {
+	const d = Buffer.from(data);
+	if (!owner.equals(PYTH_RECEIVER) || d.length < 101) return null;
+	if (!PRICE_ACCOUNT_TAG.every((b, i) => d[i] === b) || d[40] !== 1) return null;
+	if (d.subarray(41, 73).toString('hex') !== PYTH_PRICE_ID[chain]) return null;
+	const price = d.readBigInt64LE(73);
+	if (price <= 0n) return null;
+	return { price: price + d.readBigUInt64LE(81), exponent: d.readInt32LE(89), publishedAt: Number(d.readBigInt64LE(93)) };
+}
+
+/** Whether the rules program would use this price at `nowSeconds`. */
+export function priceIsFresh(price: PythPrice, nowSeconds: number): boolean {
+	return nowSeconds - price.publishedAt <= PRICE_MAX_AGE_SECONDS;
+}
+
+/** What an amount of a coin is worth in millionths of a dollar, rounded up, as the rules program computes it. */
+export function dollarsFor(chain: Chain, amount: bigint, price: PythPrice): bigint {
+	const product = amount * price.price;
+	const shift = 6 + price.exponent - DECIMALS[chain];
+	if (shift >= 0) return product * 10n ** BigInt(shift);
+	const divisor = 10n ** BigInt(-shift);
+	return (product + divisor - 1n) / divisor;
+}
+
+/** Whether a limit in dollars covers payments on this chain, so that a request needs the coin's price. */
+export function needsPrice(rules: RuleTemplate[], chain: Chain): boolean {
+	return rules.some(
+		(r) => (r.template === 'per-payment-limit' || r.template === 'spending-limit') && r.unit === 'usd' && r.limits[chain] !== undefined,
+	);
+}
+
+/** Dollars per whole coin, as a number for display. */
+export function priceInDollars(price: PythPrice): number {
+	return Number(price.price) * 10 ** price.exponent;
 }
 
 // The rules program stores a calendar period as 1, 2 or 3 where a fixed
@@ -198,7 +289,8 @@ export function ruleToProgram(rule: RuleTemplate) {
 				chains: chainMask(Object.keys(rule.limits) as Chain[]),
 				outcome: OUTCOME_CODE.block,
 				approvals: memberToProgram(rule.member),
-				limits: limitsToBase(rule.limits),
+				delay_seconds: rule.unit === 'usd' ? UNIT_DOLLARS : 0,
+				limits: limitsToBase(rule.limits, rule.unit ?? 'coin'),
 			};
 		case 'approval-over-threshold':
 			return {
@@ -225,8 +317,9 @@ export function ruleToProgram(rule: RuleTemplate) {
 				chains: chainMask(Object.keys(rule.limits) as Chain[]),
 				outcome: OUTCOME_SPENDING_LIMIT,
 				approvals: memberToProgram(rule.member),
+				delay_seconds: rule.unit === 'usd' ? UNIT_DOLLARS : 0,
 				period_seconds: periodToProgram(rule.period),
-				limits: limitsToBase(rule.limits),
+				limits: limitsToBase(rule.limits, rule.unit ?? 'coin'),
 			};
 	}
 }
@@ -243,9 +336,10 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 		return {
 			template: 'spending-limit',
 			name,
-			limits: limitsFromBase(r.chains, r.limits),
+			limits: limitsFromBase(r.chains, r.limits, r.delay_seconds === UNIT_DOLLARS ? 'usd' : 'coin'),
 			period: periodFromProgram(r.period_seconds),
 			...memberFromProgram(r.approvals),
+			...unitFromProgram(r.delay_seconds),
 		};
 	}
 	if (r.outcome === OUTCOME_TIME_LOCK) {
@@ -259,7 +353,13 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 			approvals: r.approvals,
 		};
 	}
-	return { template: 'per-payment-limit', name, limits: limitsFromBase(r.chains, r.limits), ...memberFromProgram(r.approvals) };
+	return {
+		template: 'per-payment-limit',
+		name,
+		limits: limitsFromBase(r.chains, r.limits, r.delay_seconds === UNIT_DOLLARS ? 'usd' : 'coin'),
+		...memberFromProgram(r.approvals),
+		...unitFromProgram(r.delay_seconds),
+	};
 }
 
 export function recipientToProgram(r: ApprovedRecipient) {
@@ -292,32 +392,52 @@ export function previewDecision(
 	to: string,
 	amount: bigint,
 	now = Date.now(),
+	price: PythPrice | null = null,
 ): RuleDecision {
-	const first = firstMatch(org, requestedBy, chain, to, amount);
+	// What the payment is worth in dollars, when there is a recent price.
+	const dollars = price && priceIsFresh(price, Math.floor(now / 1000)) ? dollarsFor(chain, amount, price) : null;
+	const first = firstMatch(org, requestedBy, chain, to, amount, dollars);
 	if (first.outcome === 'block') return first;
 	// Spending limits apply to every payment the other rules let through.
 	for (const s of org.spending) {
 		if (s.chain !== chain || (s.member !== null && s.member !== requestedBy)) continue;
+		const blocked = { outcome: 'block' as const, ruleName: s.ruleName, ruleIndex: s.ruleIndex, approvalsNeeded: 0, timeLock: null };
+		const worth = s.unit === 'usd' ? dollars : amount;
+		if (worth === null) return { ...blocked, spendingLimit: null, noPrice: true };
 		const running = s.periodEndsAt !== null && s.periodEndsAt > now;
-		const left = running ? toBaseUnits(chain, s.left) : toBaseUnits(chain, s.limit);
-		if (amount > left) {
+		const left = toUnits(s.unit, chain, running ? s.left : s.limit);
+		if (worth > left) {
 			return {
-				outcome: 'block',
-				ruleName: s.ruleName,
-				ruleIndex: s.ruleIndex,
-				approvalsNeeded: 0,
-				timeLock: null,
-				spendingLimit: { left: fromBaseUnits(chain, left), periodEndsAt: running ? s.periodEndsAt : null },
+				...blocked,
+				spendingLimit: { left: fromUnits(s.unit, chain, left), unit: s.unit, periodEndsAt: running ? s.periodEndsAt : null },
+				noPrice: false,
 			};
 		}
 	}
 	return first;
 }
 
-function firstMatch(org: Organization, requestedBy: number | null, chain: Chain, to: string, amount: bigint): RuleDecision {
+function firstMatch(
+	org: Organization,
+	requestedBy: number | null,
+	chain: Chain,
+	to: string,
+	amount: bigint,
+	dollars: bigint | null,
+): RuleDecision {
 	if (org.frozen) {
-		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0, timeLock: null, spendingLimit: null };
+		return {
+			outcome: 'block',
+			ruleName: 'Payments are frozen',
+			ruleIndex: null,
+			approvalsNeeded: 0,
+			timeLock: null,
+			spendingLimit: null,
+			noPrice: false,
+		};
 	}
+	// A dollar limit with no recent price cannot tell the payment is under it.
+	const lacksPrice = (rule: RuleTemplate) => rule.template === 'per-payment-limit' && rule.unit === 'usd' && dollars === null;
 	const toBytes = addressToBytes(chain, to);
 	const sameBytes = (r: ApprovedRecipient) => {
 		const b = addressToBytes(r.chain, r.address);
@@ -327,9 +447,10 @@ function firstMatch(org: Organization, requestedBy: number | null, chain: Chain,
 		const p = ruleToProgram(rule);
 		if (rule.template === 'per-payment-limit' && rule.member !== undefined && rule.member !== requestedBy) return false;
 		if (!(p.chains & (1 << CHAIN_INDEX[chain]))) return false;
-		return p.kind === KIND_RECIPIENT_NOT_APPROVED
-			? !org.recipients.some((r) => r.chain === chain && sameBytes(r))
-			: amount > BigInt(p.limits[CHAIN_INDEX[chain]].toString());
+		if (p.kind === KIND_RECIPIENT_NOT_APPROVED) return !org.recipients.some((r) => r.chain === chain && sameBytes(r));
+		if (lacksPrice(rule)) return true;
+		const worth = rule.template === 'per-payment-limit' && rule.unit === 'usd' ? dollars! : amount;
+		return worth > BigInt(p.limits[CHAIN_INDEX[chain]].toString());
 	};
 	// Every matching time lock applies; the longest wins.
 	let timeLock: RuleDecision['timeLock'] = null;
@@ -350,9 +471,10 @@ function firstMatch(org: Organization, requestedBy: number | null, chain: Chain,
 			approvalsNeeded: outcome === 'needs-approval' ? p.approvals : 0,
 			timeLock: outcome === 'block' ? null : timeLock,
 			spendingLimit: null,
+			noPrice: lacksPrice(rule),
 		};
 	}
-	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0, timeLock, spendingLimit: null };
+	return { outcome: 'allow', ruleName: 'No rule matched', ruleIndex: null, approvalsNeeded: 0, timeLock, spendingLimit: null, noPrice: false };
 }
 
 // ── Accounts ──
@@ -399,6 +521,7 @@ export function orgFromProgram(
 		if (rule.outcome !== OUTCOME_SPENDING_LIMIT) return;
 		for (const chain of chainsOf(rule.chains)) {
 			const c = CHAIN_INDEX[chain];
+			const unit: LimitUnit = rule.delay_seconds === UNIT_DOLLARS ? 'usd' : 'coin';
 			const limit = BigInt(rule.limits[c].toString());
 			const counted = BigInt(o.spending[ruleIndex].spent[c].toString());
 			const period = periodFromProgram(rule.period_seconds);
@@ -411,9 +534,10 @@ export function orgFromProgram(
 				ruleName: bytes32ToText(rule.name),
 				member: rule.approvals > 0 ? rule.approvals - 1 : null,
 				chain,
-				limit: fromBaseUnits(chain, limit),
-				spent: fromBaseUnits(chain, spent),
-				left: fromBaseUnits(chain, limit > spent ? limit - spent : 0n),
+				unit,
+				limit: fromUnits(unit, chain, limit),
+				spent: fromUnits(unit, chain, spent),
+				left: fromUnits(unit, chain, limit > spent ? limit - spent : 0n),
 				period,
 				periodEndsAt: running ? endsAt : null,
 			});
@@ -433,7 +557,10 @@ export function orgFromProgram(
 	};
 }
 
-function decisionFrom(p: Decoded): RuleDecision {
+/** `limit_resets_at` on a payment that a dollar limit blocked for want of a recent price. */
+const NO_PRICE = -1;
+
+function decisionFrom(p: Decoded, org: Organization): RuleDecision {
 	const ruleIndex = p.rule_index >= FROZEN_RULE ? null : p.rule_index;
 	const outcome: Outcome =
 		p.status === 2 ? 'block' : p.approvals_needed > 0 ? 'needs-approval' : 'allow';
@@ -443,11 +570,24 @@ function decisionFrom(p: Decoded): RuleDecision {
 	const left = BigInt(p.limit_left.toString());
 	const resetsAt = Number(p.limit_resets_at.toString());
 	const chain = CHAIN_BY_INDEX[p.chain];
+	const ruleName = bytes32ToText(p.rule_name);
+	// The payment does not record the limit's unit: it is in dollars when
+	// the rule that blocked it is still there and is in dollars.
+	const rule = ruleIndex === null ? undefined : org.rules[ruleIndex];
+	const unit: LimitUnit = rule?.template === 'spending-limit' && rule.name === ruleName && rule.unit === 'usd' ? 'usd' : 'coin';
 	const spendingLimit =
 		p.status === 2 && (left > 0n || resetsAt > 0)
-			? { left: fromBaseUnits(chain, left), periodEndsAt: resetsAt > 0 ? resetsAt * 1000 : null }
+			? { left: fromUnits(unit, chain, left), unit, periodEndsAt: resetsAt > 0 ? resetsAt * 1000 : null }
 			: null;
-	return { outcome, ruleName: bytes32ToText(p.rule_name), ruleIndex, approvalsNeeded: p.approvals_needed, timeLock, spendingLimit };
+	return {
+		outcome,
+		ruleName,
+		ruleIndex,
+		approvalsNeeded: p.approvals_needed,
+		timeLock,
+		spendingLimit,
+		noPrice: p.status === 2 && resetsAt === NO_PRICE,
+	};
 }
 
 function bitsToNames(bits: number, members: Member[]): string[] {
@@ -469,7 +609,7 @@ export function paymentFromProgram(address: PublicKey, p: Decoded, org: Organiza
 		amount: fromBaseUnits(chain, BigInt(p.amount.toString())),
 		memo: bytes32ToText(p.memo),
 		status: status === 'ready' && releaseAt !== null && releaseAt > Date.now() ? 'waiting' : status,
-		decision: decisionFrom(p),
+		decision: decisionFrom(p, org),
 		requestedBy: org.members[p.proposer]?.name ?? `Member ${p.proposer + 1}`,
 		approvedBy: bitsToNames(p.approvals, org.members),
 		rejectedBy: bitsToNames(p.rejections, org.members),
@@ -580,6 +720,8 @@ export const ix = {
 			memo: string;
 			eth?: { chainId: number; maxPriorityFeePerGas: bigint; maxFeePerGas: bigint; gasLimit: bigint };
 			btcFee?: bigint;
+			/** The coin's Pyth price account, when a limit in dollars covers the payment. */
+			price?: PublicKey;
 		},
 	) {
 		const payment = paymentAddress(programId, a.org, a.paymentIndex);
@@ -601,7 +743,15 @@ export const ix = {
 						btc_fee: new BN((a.btcFee ?? 0n).toString()),
 					},
 				},
-				[w(a.org), r(a.wallet), w(payment), r(a.proposer, true), w(a.payer, true), r(SystemProgram.programId)],
+				[
+					w(a.org),
+					r(a.wallet),
+					w(payment),
+					r(a.proposer, true),
+					w(a.payer, true),
+					r(SystemProgram.programId),
+					...(a.price ? [r(a.price)] : []),
+				],
 			),
 		};
 	},

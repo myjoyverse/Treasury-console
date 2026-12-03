@@ -13,6 +13,7 @@
 import type {
 	ApprovedRecipient,
 	Balance,
+	CoinPrice,
 	HistoryEntry,
 	Organization,
 	Payment,
@@ -38,6 +39,8 @@ export interface TreasuryRules {
 	getBalances(): Promise<Balance[]>;
 	listPayments(): Promise<Payment[]>;
 	getHistory(): Promise<HistoryEntry[]>;
+	/** Each coin's dollar price as limits in dollars would use it right now. */
+	getCoinPrices(): Promise<CoinPrice[]>;
 
 	// ── Check and approve a payment ──
 	/** What the rules would decide if the signed-in member asked, without sending anything. */

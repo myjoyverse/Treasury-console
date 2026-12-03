@@ -7,6 +7,7 @@ import {
 	type ApprovedRecipient,
 	type Chain,
 	CHAINS,
+	type CoinPrice,
 	type Member,
 	type RuleTemplate,
 	SPENDING_PERIOD_MAX_SECONDS,
@@ -22,7 +23,7 @@ import { Fragment, useEffect, useState } from 'react';
 import { useConsole } from '../App.tsx';
 import { approxUsd, usePrices } from '../prices.ts';
 import { rules } from '../rules.ts';
-import { chainName, duration, ErrorNote, PageHead, shortAddress, SpendingUsed, useAction } from '../ui.tsx';
+import { chainName, dollars, duration, ErrorNote, PageHead, shortAddress, SpendingUsed, useAction, usePoll } from '../ui.tsx';
 
 const MAX_RULES = 8;
 const MAX_RECIPIENTS = 16;
@@ -223,7 +224,9 @@ function ruleProblems(r: RuleTemplate, payers: Member[]): string[] {
 	if (amounts) {
 		const set = Object.values(amounts).filter((v): v is string => v !== undefined && v !== '');
 		if (set.length === 0) out.push('fill in at least one amount');
+		const inDollars = (r.template === 'per-payment-limit' || r.template === 'spending-limit') && r.unit === 'usd';
 		if (set.some((v) => !/^\d+(\.\d+)?$/.test(v) || Number(v) < 0)) out.push('amounts must be plain numbers, like 0.5');
+		else if (inDollars && set.some((v) => (v.split('.')[1] ?? '').length > 2)) out.push('dollar amounts have at most two decimal places');
 		else if (r.template === 'spending-limit' && set.some((v) => Number(v) === 0)) {
 			out.push('a spending limit must be above zero; leave a network empty for no limit there');
 		}
@@ -281,11 +284,15 @@ function RuleSentence({
 	}
 	if (rule.template === 'per-payment-limit') {
 		return (
-			<p className="sentence">
-				<span className="verdict block">Block</span> any single payment asked for by{' '}
+			<>
+				<p className="sentence">
+					<span className="verdict block">Block</span> any single payment asked for by{' '}
 				<Who member={rule.member} payers={payers} onChange={(member) => onChange(withMember(rule, member))} /> over{' '}
-				<Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} />.
-			</p>
+					<Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} unit={rule.unit} />, counted in{' '}
+					<Unit unit={rule.unit} onChange={(unit) => onChange(withUnit(rule, unit))} />.
+				</p>
+				{rule.unit === 'usd' && <DollarNote chains={CHAINS.filter((c) => rule.limits[c] !== undefined)} />}
+			</>
 		);
 	}
 	if (rule.template === 'time-lock') {
@@ -323,7 +330,8 @@ function RuleSentence({
 							</option>
 						))}
 					</select>{' '}
-					over <Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} />.
+					over <Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} unit={rule.unit} />, counted in{' '}
+					<Unit unit={rule.unit} onChange={(unit) => onChange(withUnit(rule, unit))} />.
 				</p>
 				<p className="small muted" style={{ marginTop: '0.25rem' }}>
 					Each network has its own total.{' '}
@@ -333,6 +341,7 @@ function RuleSentence({
 						: 'This period starts with the first payment counted in it.'}{' '}
 					Payments still waiting for approval count; a rejected or cancelled payment gives its amount back.
 				</p>
+				{rule.unit === 'usd' && <DollarNote chains={CHAINS.filter((c) => rule.limits[c] !== undefined)} />}
 			</>
 		);
 	}
@@ -362,6 +371,59 @@ type Limit = Extract<RuleTemplate, { template: 'per-payment-limit' | 'spending-l
 function withMember<T extends Limit>(rule: T, member: number | undefined): T {
 	const { member: _, ...rest } = rule;
 	return (member === undefined ? rest : { ...rest, member }) as T;
+}
+
+/**
+ * The same limit in another unit. The amounts are cleared: 10 SOL must
+ * never turn into 10 dollars by itself.
+ */
+function withUnit<T extends Limit>(rule: T, unit: 'usd' | undefined): T {
+	const { unit: _, ...rest } = rule;
+	return { ...rest, limits: {}, ...(unit ? { unit } : {}) } as T;
+}
+
+/** What a limit's amounts are in: each coin's own unit, or US dollars. */
+function Unit({ unit, onChange }: { unit: 'usd' | undefined; onChange: (unit: 'usd' | undefined) => void }) {
+	return (
+		<select aria-label="What the amounts are in" value={unit ?? ''} onChange={(e) => onChange(e.target.value === 'usd' ? 'usd' : undefined)}>
+			<option value="">each coin's own unit</option>
+			<option value="usd">US dollars</option>
+		</select>
+	);
+}
+
+/** How a limit in dollars values payments, and the prices it would use right now. */
+function DollarNote({ chains }: { chains: Chain[] }) {
+	const { data } = usePoll<CoinPrice[]>(() => rules.getCoinPrices(), 30_000);
+	const age = (p: CoinPrice) => {
+		const minutes = Math.round((Date.now() - p.publishedAt) / 60_000);
+		return minutes < 1 ? 'under a minute old' : minutes < 120 ? `${minutes} minute${minutes === 1 ? '' : 's'} old` : `${Math.round(minutes / 60)} hours old`;
+	};
+	return (
+		<>
+			<p className="small muted" style={{ marginTop: '0.25rem' }}>
+				Each payment is valued in dollars at the moment it is requested, with the coin's price from the Pyth price network. Later price
+				changes do not change what was counted. The limit is only as correct as that price. When there is no price from the last 10
+				minutes, the payment is blocked.
+			</p>
+			{data && chains.length > 0 && (
+				<ul className="small muted" style={{ margin: '0.5rem 0 0', paddingLeft: '1.25rem' }}>
+					{chains.map((c) => {
+						const p = data.find((x) => x.chain === c);
+						return (
+							<li key={c}>
+								{!p
+									? `${SYMBOL[c]}: no price found. Payments on ${chainName(c)} under this rule are blocked.`
+									: p.fresh
+										? `${SYMBOL[c]} price now: ${dollars(p.usd.toFixed(2))} (${age(p)}).`
+										: `${SYMBOL[c]}: the latest price is ${age(p)}. Payments on ${chainName(c)} under this rule are blocked until there is a newer one.`}
+							</li>
+						);
+					})}
+				</ul>
+			)}
+		</>
+	);
 }
 
 /** Whose requests a limit applies to: anyone, or one person. */
@@ -444,21 +506,25 @@ function Amounts({
 	values,
 	onChange,
 	prices,
+	unit,
 }: {
 	values: Partial<Record<Chain, string>>;
 	onChange: (v: Partial<Record<Chain, string>>) => void;
 	prices: Prices;
+	/** 'usd' when the amounts are dollars: "$ 250 on Solana". */
+	unit?: 'usd';
 }) {
 	return (
 		<>
 			{CHAINS.map((c, i) => (
 				<Fragment key={c}>
+					{unit === 'usd' && '$ '}
 					<input
 						className="amount"
 						inputMode="decimal"
-						aria-label={`Amount in ${SYMBOL[c]}`}
+						aria-label={unit === 'usd' ? `Dollars on ${chainName(c)}` : `Amount in ${SYMBOL[c]}`}
 						placeholder="no limit"
-						title={approxUsd(prices, c, values[c] ?? null) ?? undefined}
+						title={unit === 'usd' ? undefined : (approxUsd(prices, c, values[c] ?? null) ?? undefined)}
 						value={values[c] ?? ''}
 						onChange={(e) => {
 							const v = e.target.value.replace(',', '.');
@@ -468,7 +534,7 @@ function Amounts({
 							onChange(next);
 						}}
 					/>{' '}
-					{SYMBOL[c]}
+					{unit === 'usd' ? `on ${chainName(c)}` : SYMBOL[c]}
 					{i < CHAINS.length - 2 ? ', ' : i === CHAINS.length - 2 ? ' or ' : ''}
 				</Fragment>
 			))}

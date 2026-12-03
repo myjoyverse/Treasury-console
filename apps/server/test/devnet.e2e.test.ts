@@ -18,7 +18,7 @@ import { p256 } from '@noble/curves/nist.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Connection, Keypair, LAMPORTS_PER_SOL, Transaction } from '@solana/web3.js';
-import { type Balance, bitcoin as btc, type Chain, ethereum as eth, type HistoryEntry, type Organization, type Payment, type PaymentDraft, type RuleTemplate, toBaseUnits } from '@treasury/core';
+import { type Balance, bitcoin as btc, type Chain, type CoinPrice, ethereum as eth, type HistoryEntry, type Organization, type Payment, type PaymentDraft, type RuleDecision, type RuleTemplate, toBaseUnits } from '@treasury/core';
 import { describe, expect, it } from 'vitest';
 
 import { env, readKeypair, STATE_DIR, writeKeypair } from '../src/config.ts';
@@ -348,7 +348,8 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 	for (const o of others) {
 		it(`sends, holds and blocks payments on ${o.chain}, when the treasury has coins there`, async (ctx) => {
 			const balance = (await api<Balance[]>('/balances')).find((b) => b.chain === (o.chain as Chain))!;
-			if (!balance.amount || Number(balance.amount) === 0) return ctx.skip();
+			// Too few coins for the three payments and their network fees: skip.
+			if (!balance.amount || Number(balance.amount) < Number(o.total) * 1.2) return ctx.skip();
 
 			// Allowed: sent at once, and it arrives.
 			let id = await pay({ chain: o.chain, to: o.to, amount: o.small, memo: 'Allowed' });
@@ -381,6 +382,67 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 			expect(await received(o.chain, o.stranger)).toBe(0n);
 		});
 	}
+
+	it('values payments in dollars with the Pyth price, and blocks when the price is old', async () => {
+		const prices = await api<CoinPrice[]>('/coin-prices');
+		const solPrice = prices.find((p) => p.chain === 'solana');
+		// Pyth keeps the SOL price on devnet up to date; without it there is nothing to test.
+		expect(solPrice?.fresh).toBe(true);
+		const usd = solPrice!.usd;
+
+		// New rules: no single payment worth over $0.10 on Solana or Ethereum,
+		// and at most $0.15 a day on Solana.
+		const stamp = Date.now().toString(36);
+		const DOLLAR_LIMIT = 'No payment over 10 cents';
+		const DOLLAR_DAY = `15 cents a day ${stamp}`;
+		await act(admin, '/prepare/rules', {
+			admin: admin.publicKey.toBase58(),
+			rules: [
+				{ template: 'approved-recipients-only', name: 'Only pay approved suppliers', chains: ['solana', 'ethereum', 'bitcoin'] },
+				{ template: 'per-payment-limit', name: DOLLAR_LIMIT, limits: { solana: '0.1', ethereum: '0.1' }, unit: 'usd' },
+				{ template: 'spending-limit', name: DOLLAR_DAY, limits: { solana: '0.15' }, period: { kind: 'calendar', unit: 'day' }, unit: 'usd' },
+			] satisfies RuleTemplate[],
+		});
+		const saved = (await api<{ organization: Organization }>('/state')).organization;
+		expect(saved.rules[1]).toMatchObject({ unit: 'usd', limits: { solana: '0.1', ethereum: '0.1' } });
+
+		// A payment worth about 6 cents is sent, and the daily limit counts its dollar value.
+		const before = await connection.getBalance(supplier.publicKey);
+		const sixCents = (0.06 / usd).toFixed(6);
+		const elevenCents = (0.11 / usd).toFixed(6);
+		expect(await api('/check', { draft: { chain: 'solana', to: supplier.publicKey.toBase58(), amount: sixCents, memo: '' } })).toMatchObject({
+			outcome: 'allow',
+			noPrice: false,
+		});
+		let p = await waitFor(await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: sixCents, memo: 'Six cents' }), (x) => x.status === 'sent' || x.status === 'failed');
+		expect(p.error).toBeNull();
+		expect(p.status).toBe('sent');
+		expect(await connection.getBalance(supplier.publicKey)).toBe(before + Math.round(Number(sixCents) * LAMPORTS_PER_SOL));
+		const day = (await api<{ organization: Organization }>('/state')).organization.spending.find((s) => s.ruleName === DOLLAR_DAY)!;
+		expect(day.unit).toBe('usd');
+		expect(Number(day.spent)).toBeGreaterThan(0.055);
+		expect(Number(day.spent)).toBeLessThan(0.065);
+
+		// About 11 cents is over the single-payment limit.
+		p = await waitFor(await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: elevenCents, memo: 'Eleven cents' }), () => true);
+		expect(p.status).toBe('blocked');
+		expect(p.decision).toMatchObject({ ruleName: DOLLAR_LIMIT, noPrice: false });
+
+		// About 9.5 cents passes that limit, and would take the day over 15 cents.
+		const nineCents = (0.095 / usd).toFixed(6);
+		p = await waitFor(await pay({ chain: 'solana', to: supplier.publicKey.toBase58(), amount: nineCents, memo: 'Over the day' }), () => true);
+		expect(p.status).toBe('blocked');
+		expect(p.decision).toMatchObject({ ruleName: DOLLAR_DAY, noPrice: false, spendingLimit: { unit: 'usd' } });
+		expect(Number(p.decision.spendingLimit!.left)).toBeCloseTo(0.15 - Number(day.spent), 5);
+		expect(await connection.getBalance(supplier.publicKey)).toBe(before + Math.round(Number(sixCents) * LAMPORTS_PER_SOL));
+
+		// Ethereum: the check follows the age of Pyth's ETH price on devnet.
+		// When that price is over ten minutes old, the payment is blocked for want of a price.
+		const ethPrice = prices.find((x) => x.chain === 'ethereum');
+		const ethCheck = await api<RuleDecision>('/check', { draft: { chain: 'ethereum', to: ethSupplier, amount: '0.000001', memo: '' } });
+		if (ethPrice?.fresh) expect(ethCheck).toMatchObject({ outcome: 'allow', noPrice: false });
+		else expect(ethCheck).toMatchObject({ outcome: 'block', ruleName: DOLLAR_LIMIT, noPrice: true });
+	});
 
 	it('shows every rule, change and approval in the history', async () => {
 		const history = await api<HistoryEntry[]>('/history');

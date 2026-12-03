@@ -405,7 +405,9 @@
       "docs": [
         "Ask to pay. The rules decide at once: the payment is ready, needs",
         "approval, or is blocked. A blocked payment is kept, with the rule",
-        "that blocked it, so the history shows it."
+        "that blocked it, so the history shows it.",
+        "Ask to pay. When a limit in dollars covers the payment, the first",
+        "extra account is the Pyth price account for the coin."
       ],
       "discriminator": [
         102,
@@ -1040,11 +1042,21 @@
     },
     {
       "code": 6030,
+      "name": "NotAPythPrice",
+      "msg": "This is not a verified Pyth price for this coin"
+    },
+    {
+      "code": 6031,
+      "name": "NoRecentPrice",
+      "msg": "A limit in dollars needs a recent price"
+    },
+    {
+      "code": 6032,
       "name": "TimeLocked",
       "msg": "The payment's time lock has not ended"
     },
     {
-      "code": 6031,
+      "code": 6033,
       "name": "NotCancellable",
       "msg": "Only an approved payment that has not been sent can be cancelled"
     }
@@ -1655,7 +1667,10 @@
             "name": "limit_left",
             "docs": [
               "When a spending limit blocked it: how much was left in the period,",
-              "and when the period ends (0 when no period was running)."
+              "and when the period ends (0 when no period was running, -1 when a",
+              "limit in dollars blocked it for want of a recent price). For a payment",
+              "counted under a limit in dollars: its worth at the request, in",
+              "millionths of a dollar."
             ],
             "type": "u128"
           },
@@ -1991,7 +2006,9 @@
           {
             "name": "delay_seconds",
             "docs": [
-              "For \"time lock\": how long a payment waits after its last approval."
+              "For \"time lock\": how long a payment waits after its last approval.",
+              "For a single-payment limit or a spending limit: 1 when its amounts",
+              "are in millionths of a dollar, 0 when they are in the coin's units."
             ],
             "type": "u32"
           },
