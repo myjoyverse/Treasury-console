@@ -256,15 +256,20 @@ What to know before relying on it:
 - The limit is only as correct as the price. This prototype reads one price
   source and does no checks of its own on it.
 - On devnet, Pyth updated the SOL and BTC prices every minute or so when
-  this was written (December 2026), and the ETH price was hours old. Until
-  that changes, payments on Ethereum under a dollar limit are blocked.
-  Limits in ETH are not affected.
+  this was written (December 2026), and the ETH price was hours old. Without
+  a Pyth API key (see the last point), payments on Ethereum under a dollar limit are
+  blocked while that is so. Limits in ETH are not affected.
 - Each network still has its own total. A dollar limit of $1,000 a day on
   Solana and on Ethereum allows $2,000 a day in all.
 - The second-approval and waiting rules stay in coin units.
-- Not built: fetching a newer price from Pyth and placing it on devnet when
-  the one there is old. Pyth's price service needs an API key for that since
-  August 2026.
+- With `PYTH_API_KEY` in `.env`, the console fetches Pyth's newest signed
+  price and places it in the same devnet account when the one there is more
+  than 8 minutes old, just before a payment is checked or requested. Pyth's
+  own program verifies the signatures before it stores the price, so the
+  console still cannot make one up. This costs the fee payer a small devnet
+  fee each time. Pyth's price service has asked for a key since August 2026:
+  sign up at https://app.pyth.com/signup. **This step has not yet been run
+  against Pyth's service** (no key was available when it was written).
 
 ### Freeze
 

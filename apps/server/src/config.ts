@@ -44,6 +44,9 @@ export function env() {
 		sepoliaRpc: process.env.SEPOLIA_RPC_URL ?? 'https://ethereum-sepolia-rpc.publicnode.com',
 		mempoolApi: process.env.MEMPOOL_API_URL ?? 'https://mempool.space/testnet4/api',
 		port: Number(process.env.PORT ?? 8787),
+		pythPriceService: process.env.PYTH_PRICE_SERVICE_URL ?? 'https://hermes.pyth.network',
+		/** Optional. With it, the console fetches a newer price when the one on devnet is old. */
+		pythApiKey: process.env.PYTH_API_KEY || undefined,
 	};
 }
 

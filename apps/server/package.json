@@ -13,6 +13,7 @@
   "dependencies": {
     "@ika.xyz/pre-alpha-core": "0.1.0",
     "@ika.xyz/pre-alpha-solana": "0.1.0",
+    "@pythnetwork/pyth-solana-receiver": "^0.17.0",
     "@solana/web3.js": "^1.98.4",
     "@treasury/core": "*",
     "cors": "^2.8.5",

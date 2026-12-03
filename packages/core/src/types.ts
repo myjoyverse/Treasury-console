@@ -111,6 +111,11 @@ export interface CoinPrice {
 	publishedAt: number;
 	/** Whether it is recent enough for the rules to use. */
 	fresh: boolean;
+	/**
+	 * When it is not fresh: whether the console can fetch a newer one at the
+	 * next payment request.
+	 */
+	refreshable: boolean;
 }
 
 /**

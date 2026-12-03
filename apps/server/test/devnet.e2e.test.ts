@@ -436,10 +436,14 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		expect(Number(p.decision.spendingLimit!.left)).toBeCloseTo(0.15 - Number(day.spent), 5);
 		expect(await connection.getBalance(supplier.publicKey)).toBe(before + Math.round(Number(sixCents) * LAMPORTS_PER_SOL));
 
-		// Ethereum: the check follows the age of Pyth's ETH price on devnet.
-		// When that price is over ten minutes old, the payment is blocked for want of a price.
-		const ethPrice = prices.find((x) => x.chain === 'ethereum');
+		// Ethereum: when Pyth's ETH price on devnet is old, the console fetches a
+		// newer one for the check, which needs PYTH_API_KEY. With one, the price is
+		// fresh afterwards and the payment passes; without, it is blocked for want of a price.
+		const ethBefore = prices.find((x) => x.chain === 'ethereum');
 		const ethCheck = await api<RuleDecision>('/check', { draft: { chain: 'ethereum', to: ethSupplier, amount: '0.000001', memo: '' } });
+		const ethPrice = (await api<CoinPrice[]>('/coin-prices')).find((x) => x.chain === 'ethereum');
+		if (process.env.PYTH_API_KEY) expect(ethPrice?.fresh).toBe(true);
+		if (ethBefore && !ethBefore.fresh && ethPrice?.fresh) expect(ethPrice.publishedAt).toBeGreaterThan(ethBefore.publishedAt);
 		if (ethPrice?.fresh) expect(ethCheck).toMatchObject({ outcome: 'allow', noPrice: false });
 		else expect(ethCheck).toMatchObject({ outcome: 'block', ruleName: DOLLAR_LIMIT, noPrice: true });
 	});

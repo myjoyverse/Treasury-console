@@ -23,6 +23,7 @@ import {
 	type NewMember,
 	type Organization,
 	type Payment,
+	PRICE_MAX_AGE_SECONDS,
 	type PaymentDraft,
 	program as P,
 	type RuleDecision,
@@ -38,6 +39,7 @@ import { Connection, Keypair, PublicKey, Transaction, type TransactionInstructio
 import * as data from './chain-data.ts';
 import { type Deployment, env, paths, readDeployment, readJson, readKeypair, writeJson } from './config.ts';
 import { connectIka, type DWallet, dWalletFromJson, type Ika, signWithVoucher, transferDWallet } from './ika.ts';
+import { fetchSignedPrice, NoPriceService, placeSignedPrice } from './pyth.ts';
 import { accountData, confirm, send } from './solana.ts';
 
 const SIGNATURE_VOUCHER_DIGEST_OFFSET = 34;
@@ -280,19 +282,56 @@ export class Treasury {
 		return info ? P.decodePythPrice(chain, info.owner, info.data) : null;
 	}
 
+	private refreshing: Partial<Record<Chain, Promise<P.PythPrice | null>>> = {};
+	/** Whether Pyth's price service last handed out a price; null before the first try. */
+	private priceServiceWorks: boolean | null = null;
+
+	/**
+	 * The coin's price for a payment request or a check. When the one on
+	 * devnet is close to ten minutes old, fetch Pyth's newest signed price
+	 * and place it in the same account first. If that cannot be done, the
+	 * old price is returned and the rules program blocks on it.
+	 */
+	async recentPrice(chain: Chain): Promise<P.PythPrice | null> {
+		const price = await this.pythPrice(chain);
+		// Refresh two minutes before the rules program would stop using it.
+		if (price && Date.now() / 1000 - price.publishedAt <= PRICE_MAX_AGE_SECONDS - 120) return price;
+		this.refreshing[chain] ??= (async () => {
+			try {
+				const signed = await fetchSignedPrice(this.e.pythPriceService, this.e.pythApiKey, chain);
+				this.priceServiceWorks = true;
+				await placeSignedPrice(this.connection, this.feePayer, signed);
+				return await this.pythPrice(chain);
+			} catch (err) {
+				if (err instanceof NoPriceService) this.priceServiceWorks = false;
+				console.warn(`Could not refresh the ${SYMBOL[chain]} price: ${(err as Error).message}`);
+				return price;
+			} finally {
+				delete this.refreshing[chain];
+			}
+		})();
+		return this.refreshing[chain]!;
+	}
+
 	/** Each coin's dollar price as dollar limits would use it right now. */
 	async coinPrices(): Promise<CoinPrice[]> {
 		const out: CoinPrice[] = [];
+		const stale: Chain[] = [];
 		for (const chain of CHAINS) {
 			const price = await this.pythPrice(chain);
 			if (!price) continue;
-			out.push({
-				chain,
-				usd: P.priceInDollars(price),
-				publishedAt: price.publishedAt * 1000,
-				fresh: P.priceIsFresh(price, Math.floor(Date.now() / 1000)),
-			});
+			const fresh = P.priceIsFresh(price, Math.floor(Date.now() / 1000));
+			if (!fresh) stale.push(chain);
+			out.push({ chain, usd: P.priceInDollars(price), publishedAt: price.publishedAt * 1000, fresh, refreshable: false });
 		}
+		// Find out once whether a newer price can be fetched, without placing it.
+		if (stale.length > 0 && this.priceServiceWorks === null) {
+			this.priceServiceWorks = await fetchSignedPrice(this.e.pythPriceService, this.e.pythApiKey, stale[0]).then(
+				() => true,
+				() => false,
+			);
+		}
+		for (const p of out) p.refreshable = !p.fresh && this.priceServiceWorks === true;
 		return out;
 	}
 
@@ -301,7 +340,7 @@ export class Treasury {
 		const org = await this.organization();
 		if (!org) throw new Error('Create the organization first');
 		const member = org.members.find((m) => m.key === memberKey);
-		const price = P.needsPrice(org.rules, draft.chain) ? await this.pythPrice(draft.chain) : null;
+		const price = P.needsPrice(org.rules, draft.chain) ? await this.recentPrice(draft.chain) : null;
 		return P.previewDecision(org, member?.index ?? null, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount), Date.now(), price);
 	}
 
@@ -446,7 +485,7 @@ export class Treasury {
 		// A limit in dollars needs the coin's price. The rules program checks
 		// that it is Pyth's and recent; an old one blocks the payment.
 		const rules: RuleTemplate[] = org.rules.slice(0, org.rule_count).map(P.ruleFromProgram);
-		const price = P.needsPrice(rules, draft.chain) && (await this.pythPrice(draft.chain)) ? P.pythPriceAccount(draft.chain) : undefined;
+		const price = P.needsPrice(rules, draft.chain) && (await this.recentPrice(draft.chain)) ? P.pythPriceAccount(draft.chain) : undefined;
 		const { payment, instruction } = P.ix.proposePayment(this.programId, {
 			price,
 			org: address,

@@ -416,7 +416,9 @@ function DollarNote({ chains }: { chains: Chain[] }) {
 									? `${SYMBOL[c]}: no price found. Payments on ${chainName(c)} under this rule are blocked.`
 									: p.fresh
 										? `${SYMBOL[c]} price now: ${dollars(p.usd.toFixed(2))} (${age(p)}).`
-										: `${SYMBOL[c]}: the latest price is ${age(p)}. Payments on ${chainName(c)} under this rule are blocked until there is a newer one.`}
+										: p.refreshable
+											? `${SYMBOL[c]}: the latest price here is ${age(p)}. The console fetches a newer one when a payment is requested.`
+											: `${SYMBOL[c]}: the latest price is ${age(p)}. Payments on ${chainName(c)} under this rule are blocked until there is a newer one.`}
 							</li>
 						);
 					})}
