@@ -1,4 +1,4 @@
-import { CHAIN_LABEL, type Chain, type Payment, type PaymentStatus, SYMBOL } from '@treasury/core';
+import { CHAIN_LABEL, type Chain, type Payment, type PaymentStatus, type SpendingStatus, SYMBOL } from '@treasury/core';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 
 /** Load something now and every `everyMs`; `reload` refreshes at once. */
@@ -165,6 +165,20 @@ export function SendsAt({ at }: { at: number }) {
 	return (
 		<span>
 			Sends at {when(at)} ({left === 'now' ? 'any moment now' : left})
+		</span>
+	);
+}
+
+/** How much of a spending limit is used on one network: "0.9 of 3 SOL used so far; the period ends …". */
+export function SpendingUsed({ status }: { status: SpendingStatus }) {
+	const left = useTimeLeft(status.periodEndsAt);
+	return (
+		<span>
+			{status.periodEndsAt === null
+				? `Nothing counted yet of ${money(status.chain, status.limit)}. The next payment starts a period of ${duration(status.periodSeconds)}.`
+				: `${status.spent} of ${money(status.chain, status.limit)} used, ${money(status.chain, status.left)} left. The period ends ${
+						left === 'now' ? 'any moment now' : `at ${when(status.periodEndsAt)} (${left})`
+					}.`}
 		</span>
 	);
 }

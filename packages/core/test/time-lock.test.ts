@@ -17,6 +17,7 @@ const org = {
 	frozen: false,
 	rules,
 	recipients: [{ chain: 'solana', address: supplier, name: 'Acme' }],
+	spending: [],
 } as unknown as Organization;
 
 const sol = (n: number) => BigInt(Math.round(n * 1e9));

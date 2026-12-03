@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useConsole } from '../App.tsx';
 import { approxUsd, usePrices } from '../prices.ts';
 import { importConsoleKey, rules } from '../rules.ts';
-import { chainName, ErrorNote, Link, money, navigate, PageHead, payee, SendsAt, StatusWord, useAction, usePoll } from '../ui.tsx';
+import { chainName, ErrorNote, Link, money, navigate, PageHead, payee, SendsAt, SpendingUsed, StatusWord, useAction, usePoll } from '../ui.tsx';
 
 const FAUCETS = {
 	solana: 'https://faucet.solana.com',
@@ -125,6 +125,28 @@ export function Overview() {
 					</table>
 				)}
 			</section>
+
+			{org.spending.length > 0 && (
+				<section className="section">
+					<div className="spread" style={{ marginBottom: '1rem' }}>
+						<h2>Spending limits</h2>
+						<Link to="/rules">Rules</Link>
+					</div>
+					<table>
+						<tbody>
+							{org.spending.map((s) => (
+								<tr key={`${s.ruleIndex}:${s.chain}`}>
+									<td>{s.ruleName}</td>
+									<td>{chainName(s.chain)}</td>
+									<td className="small muted">
+										<SpendingUsed status={s} />
+									</td>
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</section>
+			)}
 
 			{timed.length > 0 && (
 				<section className="section">
