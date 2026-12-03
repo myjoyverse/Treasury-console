@@ -7,6 +7,7 @@ import {
 	type ApprovedRecipient,
 	type Chain,
 	CHAINS,
+	type Member,
 	type RuleTemplate,
 	SPENDING_PERIOD_MAX_SECONDS,
 	SPENDING_PERIOD_MIN_SECONDS,
@@ -62,7 +63,8 @@ export function Rules() {
 	const [baseline, setBaseline] = useState<RuleTemplate[]>(org.rules);
 	const save = useAction();
 	const prices = usePrices();
-	const approvers = org.members.filter((m) => m.role !== 'auditor').length;
+	const payers = org.members.filter((m) => m.role !== 'auditor');
+	const approvers = payers.length;
 
 	// Follow changes saved elsewhere, unless there are unsaved edits here.
 	useEffect(() => {
@@ -73,7 +75,7 @@ export function Rules() {
 	}, [org.rules]); // eslint-disable-line react-hooks/exhaustive-deps
 
 	const dirty = !same(draft, org.rules);
-	const problems = draft.flatMap((r, i) => ruleProblems(r, approvers).map((p) => `Rule ${i + 1}: ${p}`));
+	const problems = draft.flatMap((r, i) => ruleProblems(r, payers).map((p) => `Rule ${i + 1}: ${p}`));
 
 	const update = (i: number, r: RuleTemplate) => setDraft(draft.map((x, j) => (j === i ? r : x)));
 	const move = (i: number, d: -1 | 1) => {
@@ -106,7 +108,7 @@ export function Rules() {
 											onChange={(e) => update(i, { ...r, name: e.target.value })}
 										/>
 									</div>
-									<RuleSentence rule={r} onChange={(x) => update(i, x)} approvers={approvers} prices={prices} />
+									<RuleSentence rule={r} onChange={(x) => update(i, x)} payers={payers} prices={prices} />
 									{/* What a saved spending limit has counted so far. */}
 									{!dirty && r.template === 'spending-limit' && <SpendingSoFar status={org.spending.filter((s) => s.ruleIndex === i)} />}
 								</div>
@@ -205,8 +207,12 @@ export function Rules() {
 	);
 }
 
-function ruleProblems(r: RuleTemplate, approvers: number): string[] {
+function ruleProblems(r: RuleTemplate, payers: Member[]): string[] {
 	const out: string[] = [];
+	const approvers = payers.length;
+	if ((r.template === 'per-payment-limit' || r.template === 'spending-limit') && r.member !== undefined && !payers.some((m) => m.index === r.member)) {
+		out.push('pick a person who can request payments, or anyone');
+	}
 	if (!r.name.trim()) out.push('give it a name');
 	const amounts =
 		r.template === 'per-payment-limit' || r.template === 'spending-limit'
@@ -244,14 +250,16 @@ type Prices = ReturnType<typeof usePrices>;
 function RuleSentence({
 	rule,
 	onChange,
-	approvers,
+	payers,
 	prices,
 }: {
 	rule: RuleTemplate;
 	onChange: (r: RuleTemplate) => void;
-	approvers: number;
+	/** The members who can request and approve payments. */
+	payers: Member[];
 	prices: Prices;
 }) {
+	const approvers = payers.length;
 	if (rule.template === 'approved-recipients-only') {
 		const toggle = (c: Chain) =>
 			onChange({ ...rule, chains: rule.chains.includes(c) ? rule.chains.filter((x) => x !== c) : CHAINS.filter((x) => x === c || rule.chains.includes(x)) });
@@ -274,7 +282,8 @@ function RuleSentence({
 	if (rule.template === 'per-payment-limit') {
 		return (
 			<p className="sentence">
-				<span className="verdict block">Block</span> any single payment over{' '}
+				<span className="verdict block">Block</span> any single payment asked for by{' '}
+				<Who member={rule.member} payers={payers} onChange={(member) => onChange(withMember(rule, member))} /> over{' '}
 				<Amounts values={rule.limits} onChange={(limits) => onChange({ ...rule, limits })} prices={prices} />.
 			</p>
 		);
@@ -301,7 +310,8 @@ function RuleSentence({
 		return (
 			<>
 				<p className="sentence">
-					<span className="verdict block">Block</span> any payment that would take the total paid out in{' '}
+					<span className="verdict block">Block</span> any payment that would take the total asked for by{' '}
+					<Who member={rule.member} payers={payers} onChange={(member) => onChange(withMember(rule, member))} /> in{' '}
 					<select
 						aria-label="Length of the period"
 						value={current}
@@ -317,6 +327,7 @@ function RuleSentence({
 				</p>
 				<p className="small muted" style={{ marginTop: '0.25rem' }}>
 					Each network has its own total.{' '}
+					{rule.member !== undefined && 'Only payments this person asks for count, whoever approves them. '}
 					{rule.period.kind === 'calendar'
 						? `A calendar ${rule.period.unit} is counted in UTC${rule.period.unit === 'week' ? ', from Monday' : ''}, which can differ from your local time.`
 						: 'This period starts with the first payment counted in it.'}{' '}
@@ -342,6 +353,33 @@ function RuleSentence({
 			</select>{' '}
 			approved it. The person who asks for the payment counts as one approval.
 		</p>
+	);
+}
+
+type Limit = Extract<RuleTemplate, { template: 'per-payment-limit' | 'spending-limit' }>;
+
+/** The same limit for one member, or for everyone when `member` is undefined. */
+function withMember<T extends Limit>(rule: T, member: number | undefined): T {
+	const { member: _, ...rest } = rule;
+	return (member === undefined ? rest : { ...rest, member }) as T;
+}
+
+/** Whose requests a limit applies to: anyone, or one person. */
+function Who({ member, payers, onChange }: { member: number | undefined; payers: Member[]; onChange: (member: number | undefined) => void }) {
+	return (
+		<select
+			aria-label="Whose requests the limit applies to"
+			value={member ?? ''}
+			onChange={(e) => onChange(e.target.value === '' ? undefined : Number(e.target.value))}
+		>
+			<option value="">anyone</option>
+			{member !== undefined && !payers.some((m) => m.index === member) && <option value={member}>someone who cannot request payments</option>}
+			{payers.map((m) => (
+				<option key={m.index} value={m.index}>
+					{m.name}
+				</option>
+			))}
+		</select>
 	);
 }
 

@@ -47,6 +47,11 @@ export type RuleTemplate =
 			template: 'per-payment-limit';
 			name: string;
 			limits: Partial<Record<Chain, string>>;
+			/**
+			 * Whose requests the limit applies to: a member's index. Left out, it
+			 * applies to everyone.
+			 */
+			member?: number;
 	  }
 	| {
 			template: 'approval-over-threshold';
@@ -75,6 +80,11 @@ export type RuleTemplate =
 			name: string;
 			limits: Partial<Record<Chain, string>>;
 			period: SpendingPeriod;
+			/**
+			 * Whose requests the limit counts: a member's index. Left out, it
+			 * counts everyone's.
+			 */
+			member?: number;
 	  };
 
 /**
@@ -96,6 +106,8 @@ export const SPENDING_PERIOD_MAX_SECONDS = 30 * 24 * 60 * 60;
 export interface SpendingStatus {
 	ruleIndex: number;
 	ruleName: string;
+	/** The member whose requests this limit counts; null when it counts everyone's. */
+	member: number | null;
 	chain: Chain;
 	limit: string;
 	spent: string;

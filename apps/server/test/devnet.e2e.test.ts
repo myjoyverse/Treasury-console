@@ -118,6 +118,8 @@ async function waitFor(paymentId: string, done: (p: Payment) => boolean, minutes
 
 const RULES: RuleTemplate[] = [
 	{ template: 'approved-recipients-only', name: 'Only pay approved suppliers', chains: ['solana', 'ethereum', 'bitcoin'] },
+	// For one person only. It sits above the approval rule, so it decides first.
+	{ template: 'per-payment-limit', name: 'Alex: no payment over 0.1 SOL', limits: { solana: '0.1' }, member: 0 },
 	{ template: 'per-payment-limit', name: 'No single payment over 0.2 SOL', limits: { solana: '0.2', ethereum: '0.05', bitcoin: '0.001' } },
 	{
 		template: 'approval-over-threshold',
@@ -145,9 +147,18 @@ const RULES: RuleTemplate[] = [
 		limits: { solana: '5' },
 		period: { kind: 'calendar', unit: 'month' },
 	},
+	{
+		// Counts only what Sam asks for. Sam asks for nothing in this test.
+		template: 'spending-limit',
+		name: `Sam's day ${Date.now().toString(36)}`,
+		limits: { solana: '0.001' },
+		period: { kind: 'calendar', unit: 'day' },
+		member: 1,
+	},
 ];
-const CAP = RULES[4].name;
-const MONTH_CAP = RULES[5].name;
+const CAP = RULES[5].name;
+const MONTH_CAP = RULES[6].name;
+const SAMS_DAY = RULES[7].name;
 
 describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 	let org: Organization;
@@ -284,6 +295,34 @@ describe('devnet, end to end', { timeout: 15 * 60_000 }, () => {
 		const now = new Date();
 		expect(month).toMatchObject({ spent: '0.026', left: '4.974', period: { kind: 'calendar', unit: 'month' } });
 		expect(month.periodEndsAt).toBe(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+		expect(await connection.getBalance(supplier.publicKey)).toBe(0.026 * LAMPORTS_PER_SOL);
+	});
+
+	it("applies one person's limits only to what that person asks for", async () => {
+		// Alex asked for every payment so far: Sam's limit of 0.001 SOL counted none of them.
+		const sams = (await api<{ organization: Organization }>('/state')).organization.spending.find((s) => s.ruleName === SAMS_DAY)!;
+		expect(sams).toMatchObject({ member: 1, limit: '0.001', spent: '0', left: '0.001', periodEndsAt: null });
+
+		// The same payment is fine from Alex and over the limit from Sam.
+		const small: PaymentDraft = { chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.002', memo: '' };
+		expect(await api('/check', { member: org.members[0].key, draft: small })).toMatchObject({ outcome: 'allow' });
+		expect(await api('/check', { member: org.members[1].key, draft: small })).toMatchObject({
+			outcome: 'block',
+			ruleName: SAMS_DAY,
+			spendingLimit: { left: '0.001', periodEndsAt: null },
+		});
+
+		// Alex's own limit stops Alex below the 0.2 SOL limit for everyone, and would not stop Sam.
+		const large: PaymentDraft = { chain: 'solana', to: supplier.publicKey.toBase58(), amount: '0.15', memo: 'Over my limit' };
+		// From Sam it gets past Alex's limit, and is stopped later by the hourly limit for everyone.
+		expect(await api('/check', { member: org.members[1].key, draft: large })).toMatchObject({ outcome: 'block', ruleName: CAP });
+		expect(await api('/check', { member: org.members[0].key, draft: large })).toMatchObject({
+			outcome: 'block',
+			ruleName: 'Alex: no payment over 0.1 SOL',
+		});
+		const blocked = await waitFor(await pay(large), () => true);
+		expect(blocked.status).toBe('blocked');
+		expect(blocked.decision.ruleName).toBe('Alex: no payment over 0.1 SOL');
 		expect(await connection.getBalance(supplier.publicKey)).toBe(0.026 * LAMPORTS_PER_SOL);
 	});
 

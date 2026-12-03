@@ -1331,3 +1331,109 @@ fn spending_limit_rules_are_checked() {
     add_rule(&mut ctx, &o, spending_rule(60)).unwrap();
     add_rule(&mut ctx, &o, spending_rule(30 * DAY)).unwrap();
 }
+
+// ── Limits per person ──
+
+/// Bob is member 1: a personal limit stores his index plus one.
+const FOR_BOB: u8 = 2;
+
+fn pay_sol_as(ctx: &mut DWalletTestContext, o: &Org, who: &Keypair, amount: u128) -> tr::Payment {
+    let payment = propose(ctx, o, who, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, amount)).unwrap();
+    read(ctx, &payment)
+}
+
+#[test]
+fn a_personal_single_payment_limit_applies_only_to_that_member() {
+    let (mut ctx, o) = setup();
+    add_rule(
+        &mut ctx,
+        &o,
+        tr::Rule {
+            kind: tr::rules::KIND_AMOUNT_ABOVE,
+            chains: 0b001,
+            outcome: tr::rules::OUTCOME_BLOCK,
+            approvals: FOR_BOB,
+            delay_seconds: 0,
+            period_seconds: 0,
+            limits: [SOL / 2, 0, 0],
+            name: name("Founder: 0.5 SOL per payment"),
+        },
+    )
+    .unwrap();
+
+    // Bob is over his own limit; the same payment from the admin goes through.
+    let p = pay_sol_as(&mut ctx, &o, &o.bob, 6 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(p.rule_name, name("Founder: 0.5 SOL per payment"));
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.admin, 6 * SOL / 10).status, tr::STATUS_READY);
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.carol, 6 * SOL / 10).status, tr::STATUS_READY);
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.bob, 4 * SOL / 10).status, tr::STATUS_READY);
+}
+
+#[test]
+fn a_personal_spending_limit_counts_only_that_members_requests() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(DAY)).unwrap(); // rule 3: 3 SOL a day, everyone
+    let mut bobs = spending_rule(DAY);
+    bobs.approvals = FOR_BOB;
+    bobs.chains = 0b001;
+    bobs.limits = [SOL, 0, 0];
+    bobs.name = name("Founder: 1 SOL a day");
+    add_rule(&mut ctx, &o, bobs).unwrap(); // rule 4
+    let spent = |ctx: &DWalletTestContext, rule: usize| {
+        let org: tr::Org = read(ctx, &o.org);
+        org.spending[rule].spent[0]
+    };
+
+    // Bob's request counts toward both limits; the admin's only toward everyone's.
+    let p = pay_sol_as(&mut ctx, &o, &o.bob, 6 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.spend_mask, 0b11000);
+    let p = pay_sol_as(&mut ctx, &o, &o.admin, 9 * SOL / 10);
+    assert_eq!(p.spend_mask, 0b01000);
+    assert_eq!(spent(&ctx, 3), 15 * SOL / 10);
+    assert_eq!(spent(&ctx, 4), 6 * SOL / 10);
+
+    // Bob has 0.4 SOL left of his own limit, though everyone's has 1.5 left.
+    let p = pay_sol_as(&mut ctx, &o, &o.bob, 5 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 4);
+    assert_eq!(p.limit_left, 4 * SOL / 10);
+    // The admin and Carol are not held to Bob's limit.
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.carol, 9 * SOL / 10).status, tr::STATUS_READY);
+    // Everyone's limit still binds Bob: 0.6 left of it, so his 0.4 fits and 0.7 from the admin does not.
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.bob, 4 * SOL / 10).status, tr::STATUS_READY);
+    let p = pay_sol_as(&mut ctx, &o, &o.admin, 7 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(spent(&ctx, 4), SOL);
+
+    // Handing the limit to Carol starts it from zero: Bob's total is not hers.
+    let org: tr::Org = read(&ctx, &o.org);
+    let mut rules: Vec<tr::Rule> = org.rules[..org.rule_count as usize].to_vec();
+    rules[4].approvals = 3;
+    admin_action(&mut ctx, &o, &o.admin, tr::instruction::SetRules { new_rules: rules }).unwrap();
+    assert_eq!(spent(&ctx, 4), 0);
+    // Everyone's limit keeps its total: 0.6 + 0.9 + 0.9 + 0.4.
+    assert_eq!(spent(&ctx, 3), 28 * SOL / 10);
+}
+
+#[test]
+fn personal_limit_rules_are_checked() {
+    let (mut ctx, o) = setup();
+    let invalid = err_code(tr::TreasuryError::InvalidRule);
+    let personal = |member_plus_one: u8| {
+        let mut rule = spending_rule(DAY);
+        rule.approvals = member_plus_one;
+        rule
+    };
+    // Members 0 to 3 exist; member 3 is the auditor, who cannot request payments.
+    expect_error(add_rule(&mut ctx, &o, personal(5)), invalid);
+    expect_error(add_rule(&mut ctx, &o, personal(4)), invalid);
+    add_rule(&mut ctx, &o, personal(3)).unwrap();
+    // Only limits can be personal.
+    let mut lock = time_lock_rule(HOUR);
+    lock.approvals = FOR_BOB;
+    expect_error(add_rule(&mut ctx, &o, lock), invalid);
+}

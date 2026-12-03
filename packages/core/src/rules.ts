@@ -40,7 +40,7 @@ export interface TreasuryRules {
 	getHistory(): Promise<HistoryEntry[]>;
 
 	// ── Check and approve a payment ──
-	/** What the rules would decide, without sending anything. */
+	/** What the rules would decide if the signed-in member asked, without sending anything. */
 	checkPayment(draft: PaymentDraft): Promise<RuleDecision>;
 	/** Ask to pay. The rules decide at once: ready, needs approval, or blocked. */
 	submitPayment(draft: PaymentDraft): Promise<Payment>;

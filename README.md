@@ -203,10 +203,31 @@ The period is one of two kinds:
 - A blocked payment's page names the rule, says how much is left and when the
   period ends. The Overview and the Rules page show how much of each limit is
   used.
-- Saving the rules again keeps a limit's running total, as long as its name
-  and period are unchanged. Renaming it or changing its period starts it from
-  zero. A payment requested before the rules were saved gives nothing back
+- Saving the rules again keeps a limit's running total, as long as its name,
+  period and person are unchanged. Changing any of them starts it from zero. A payment requested before the rules were saved gives nothing back
   when it is later rejected or cancelled.
+
+### Limits for one person
+
+The two limits, **Limit per payment** and **Spending limit per period**, each
+have a blank for whose requests they apply to: **anyone**, or one named
+person. With a person picked, the limit looks only at payments that person
+asks for.
+
+- "Asks for" means the person who files the payment request. Who approves it
+  does not matter: a payment Sam asks for counts against Sam's limit even when
+  Alex approves it, and a payment Alex asks for never counts against Sam's.
+- Only admins and approvers can be picked, because auditors cannot ask for
+  payments.
+- A limit per payment for one person is checked in the list's order like any
+  other rule, so place it above a rule that would decide first. A spending
+  limit for one person applies on top of the other rules, and next to a
+  spending limit for everyone: both must have room.
+- A limit for one person does not limit the team. Two people with 1 SOL a day
+  each can pay out 2 SOL a day together; add a limit for anyone to cap the
+  total.
+- Changing the person on a spending limit starts it from zero: one person's
+  total is never handed to another.
 
 ### Freeze
 
@@ -237,7 +258,7 @@ wallet.
 ## Tests
 
 ```sh
-npm run test:program   # the rules program: 38 offline tests, including one per rule flow, the time lock and the spending limit
+npm run test:program   # the rules program: 41 offline tests, including one per rule flow, the time lock, the spending limit and limits for one person
 npm test               # shared code: the exact bytes each network signs
 npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
 ```
@@ -245,7 +266,7 @@ npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w
 The devnet test creates an organization (or reuses it), sets the rules with a
 1-minute time lock, sends an allowed payment, approves a held one with a
 simulated passkey and checks it waits out the lock before it is sent, cancels
-one during its wait, runs into an hourly spending limit, and checks a blocked one and the history. Solana always runs. The same allowed, held and blocked payments also run on
+one during its wait, runs into an hourly spending limit, checks that one person's limits leave the other person alone, and checks a blocked one and the history. Solana always runs. The same allowed, held and blocked payments also run on
 Ethereum and Bitcoin when the treasury holds faucet coins there, and are
 skipped otherwise.
 

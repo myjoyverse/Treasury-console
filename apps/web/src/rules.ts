@@ -185,7 +185,7 @@ class PrototypeRules implements TreasuryRules {
 	listPayments = () => api<Payment[]>('/payments');
 	getHistory = () => api<HistoryEntry[]>('/history');
 
-	checkPayment = (draft: PaymentDraft) => api<RuleDecision>('/check', { draft });
+	checkPayment = (draft: PaymentDraft) => api<RuleDecision>('/check', { member: this.me.publicKey.toBase58(), draft });
 
 	async submitPayment(draft: PaymentDraft): Promise<Payment> {
 		let paymentId = '';

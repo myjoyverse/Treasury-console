@@ -268,10 +268,12 @@ export class Treasury {
 		return out.sort((a, b) => b.at - a.at);
 	}
 
-	async checkPayment(draft: PaymentDraft): Promise<RuleDecision> {
+	/** What the rules would decide if the member with this key asked for the payment. */
+	async checkPayment(draft: PaymentDraft, memberKey: string | null): Promise<RuleDecision> {
 		const org = await this.organization();
 		if (!org) throw new Error('Create the organization first');
-		return P.previewDecision(org, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount));
+		const member = org.members.find((m) => m.key === memberKey);
+		return P.previewDecision(org, member?.index ?? null, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount));
 	}
 
 	// ── Member actions: prepare, the member signs, then submit ──

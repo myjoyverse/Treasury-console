@@ -1982,7 +1982,9 @@
           {
             "name": "approvals",
             "docs": [
-              "For \"needs approval\": how many approvals."
+              "For \"needs approval\": how many approvals. For a single-payment limit",
+              "or a spending limit: who it is for, 0 for everyone or a member's",
+              "index plus one."
             ],
             "type": "u8"
           },
@@ -1996,7 +1998,8 @@
           {
             "name": "period_seconds",
             "docs": [
-              "For \"spending limit\": the length of a period."
+              "For \"spending limit\": the length of a period, or 1, 2 or 3 for a",
+              "calendar day, week or month in UTC."
             ],
             "type": "u32"
           },
@@ -2071,7 +2074,8 @@
           {
             "name": "started_at",
             "docs": [
-              "When the current period started."
+              "When the current period started: at its first payment, or at the",
+              "start of the calendar period."
             ],
             "type": {
               "array": [

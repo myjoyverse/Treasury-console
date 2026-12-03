@@ -3,7 +3,7 @@
 
 use anchor_lang::prelude::*;
 
-use crate::{can_approve, Org, Payment, Rule, TreasuryError, ADDRESS_LEN, MAX_RULES, NAME_LEN};
+use crate::{can_approve, Org, Payment, Rule, TreasuryError, ADDRESS_LEN, MAX_RULES, NAME_LEN, ROLE_AUDITOR};
 
 pub const KIND_AMOUNT_ABOVE: u8 = 0;
 pub const KIND_RECIPIENT_NOT_APPROVED: u8 = 1;
@@ -122,7 +122,30 @@ pub fn approver_count(org: &Org) -> u8 {
         .count() as u8
 }
 
-pub fn validate(rule: &Rule, approvers: u8) -> Result<()> {
+/// Whether a rule is a limit: a single-payment limit or a spending limit.
+/// A limit can be personal: it then applies only to payments one member
+/// requests.
+fn is_limit(rule: &Rule) -> bool {
+    rule.outcome == OUTCOME_SPENDING_LIMIT || (rule.outcome == OUTCOME_BLOCK && rule.kind == KIND_AMOUNT_ABOVE)
+}
+
+/// The member a personal limit is for. A limit keeps this in `approvals`,
+/// which it does not otherwise use: 0 means everyone, and n means the member
+/// at index n - 1.
+pub fn limit_member(rule: &Rule) -> Option<u8> {
+    if is_limit(rule) && rule.approvals > 0 {
+        Some(rule.approvals - 1)
+    } else {
+        None
+    }
+}
+
+/// Whether a rule applies to payments this member requests.
+fn applies_to(rule: &Rule, proposer: u8) -> bool {
+    limit_member(rule).map_or(true, |member| member == proposer)
+}
+
+pub fn validate(org: &Org, rule: &Rule, approvers: u8) -> Result<()> {
     require!(rule.kind <= KIND_EVERY_PAYMENT, TreasuryError::InvalidRule);
     require!(rule.outcome <= OUTCOME_SPENDING_LIMIT, TreasuryError::InvalidRule);
     if rule.outcome == OUTCOME_TIME_LOCK {
@@ -154,6 +177,12 @@ pub fn validate(rule: &Rule, approvers: u8) -> Result<()> {
             rule.approvals >= 1 && rule.approvals <= approvers,
             TreasuryError::InvalidRule
         );
+    } else if let Some(member) = limit_member(rule) {
+        // A personal limit names a member who can request payments.
+        require!(member < org.member_count, TreasuryError::InvalidRule);
+        require!(org.members[member as usize].role != ROLE_AUDITOR, TreasuryError::InvalidRule);
+    } else {
+        require!(rule.approvals == 0, TreasuryError::InvalidRule);
     }
     Ok(())
 }
@@ -165,8 +194,8 @@ fn is_approved_recipient(org: &Org, chain: u8, recipient: &[u8; ADDRESS_LEN], le
         .any(|r| r.chain == chain && r.len as usize == len && r.address[..len] == recipient[..len])
 }
 
-fn matches(org: &Org, rule: &Rule, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> bool {
-    if rule.chains & (1u8 << chain) == 0 {
+fn matches(org: &Org, rule: &Rule, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> bool {
+    if rule.chains & (1u8 << chain) == 0 || !applies_to(rule, proposer) {
         return false;
     }
     match rule.kind {
@@ -177,7 +206,7 @@ fn matches(org: &Org, rule: &Rule, chain: u8, recipient: &[u8; ADDRESS_LEN], len
     }
 }
 
-pub fn evaluate(org: &Org, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> Decision {
+pub fn evaluate(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> Decision {
     if org.frozen {
         return Decision {
             outcome: OUTCOME_BLOCK,
@@ -190,7 +219,7 @@ pub fn evaluate(org: &Org, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize,
         if rule.outcome >= OUTCOME_TIME_LOCK {
             continue;
         }
-        if matches(org, rule, chain, recipient, len, amount) {
+        if matches(org, rule, proposer, chain, recipient, len, amount) {
             return Decision {
                 outcome: rule.outcome,
                 rule_index: i as u8,
@@ -218,10 +247,10 @@ pub struct TimeLock {
 }
 
 /// The longest time lock that applies to this payment, if any.
-pub fn time_lock(org: &Org, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> Option<TimeLock> {
+pub fn time_lock(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> Option<TimeLock> {
     let mut best: Option<TimeLock> = None;
     for (i, rule) in org.rules.iter().take(org.rule_count as usize).enumerate() {
-        if rule.outcome != OUTCOME_TIME_LOCK || !matches(org, rule, chain, recipient, len, amount) {
+        if rule.outcome != OUTCOME_TIME_LOCK || !matches(org, rule, proposer, chain, recipient, len, amount) {
             continue;
         }
         if best.as_ref().map_or(true, |b| rule.delay_seconds > b.delay_seconds) {
@@ -243,8 +272,8 @@ pub struct OverLimit {
     pub resets_at: i64,
 }
 
-fn covers(rule: &Rule, chain: u8) -> bool {
-    rule.outcome == OUTCOME_SPENDING_LIMIT && rule.chains & (1u8 << chain) != 0
+fn covers(rule: &Rule, proposer: u8, chain: u8) -> bool {
+    rule.outcome == OUTCOME_SPENDING_LIMIT && rule.chains & (1u8 << chain) != 0 && applies_to(rule, proposer)
 }
 
 /// When the rule's running period on this chain ends, or 0 if none is running.
@@ -262,10 +291,10 @@ fn period_end(org: &Org, index: usize, chain: usize, now: i64) -> i64 {
 }
 
 /// The first spending limit this payment would break, if any. Changes nothing.
-pub fn over_limit(org: &Org, chain: u8, amount: u128, now: i64) -> Option<OverLimit> {
+pub fn over_limit(org: &Org, proposer: u8, chain: u8, amount: u128, now: i64) -> Option<OverLimit> {
     let c = chain as usize;
     for (i, rule) in org.rules.iter().take(org.rule_count as usize).enumerate() {
-        if !covers(rule, chain) {
+        if !covers(rule, proposer, chain) {
             continue;
         }
         let end = period_end(org, i, c, now);
@@ -278,13 +307,14 @@ pub fn over_limit(org: &Org, chain: u8, amount: u128, now: i64) -> Option<OverLi
     None
 }
 
-/// Count a payment toward every spending limit that covers it. Returns one
+/// Count a payment toward every spending limit that covers it: the limits
+/// for everyone, and the requester's personal ones. Returns one
 /// bit per rule it was counted under.
-pub fn count_spending(org: &mut Org, chain: u8, amount: u128, now: i64) -> Result<u8> {
+pub fn count_spending(org: &mut Org, proposer: u8, chain: u8, amount: u128, now: i64) -> Result<u8> {
     let c = chain as usize;
     let mut mask = 0u8;
     for i in 0..(org.rule_count as usize).min(MAX_RULES) {
-        if !covers(&org.rules[i], chain) {
+        if !covers(&org.rules[i], proposer, chain) {
             continue;
         }
         if period_end(org, i, c, now) == 0 {

@@ -211,10 +211,10 @@ pub mod treasury_rules {
         let admin = require_admin(org, &ctx.accounts.admin.key())?;
         let approvers = rules::approver_count(org);
         for rule in new_rules.iter() {
-            rules::validate(rule, approvers)?;
+            rules::validate(org, rule, approvers)?;
         }
         // A spending limit keeps its running total when the rules are saved
-        // again, as long as its name and period are unchanged.
+        // again, as long as its name, period and member are unchanged.
         let old_rules = org.rules;
         let old_count = org.rule_count as usize;
         let old_spending = org.spending;
@@ -229,6 +229,7 @@ pub mod treasury_rules {
                 o.outcome == rules::OUTCOME_SPENDING_LIMIT
                     && o.name == rule.name
                     && o.period_seconds == rule.period_seconds
+                    && o.approvals == rule.approvals
             });
             if let Some(j) = same {
                 org.spending[i] = old_spending[j];
@@ -410,14 +411,14 @@ pub mod treasury_rules {
         }
 
         let now = Clock::get()?.unix_timestamp;
-        let mut decision: Decision = evaluate(org, args.chain, &recipient, recipient_len, args.amount);
-        let lock = rules::time_lock(org, args.chain, &recipient, recipient_len, args.amount);
+        let mut decision: Decision = evaluate(org, proposer, args.chain, &recipient, recipient_len, args.amount);
+        let lock = rules::time_lock(org, proposer, args.chain, &recipient, recipient_len, args.amount);
         // Spending limits apply to every payment the other rules let through.
         let mut limit_left = 0u128;
         let mut limit_resets_at = 0i64;
         let mut spend_mask = 0u8;
         if decision.outcome != rules::OUTCOME_BLOCK {
-            match rules::over_limit(org, args.chain, args.amount, now) {
+            match rules::over_limit(org, proposer, args.chain, args.amount, now) {
                 Some(over) => {
                     decision = Decision {
                         outcome: rules::OUTCOME_BLOCK,
@@ -430,7 +431,7 @@ pub mod treasury_rules {
                 }
                 // Counted from the request, so payments still waiting for
                 // approval or in a time lock already use up the limit.
-                None => spend_mask = rules::count_spending(org, args.chain, args.amount, now)?,
+                None => spend_mask = rules::count_spending(org, proposer, args.chain, args.amount, now)?,
             }
         }
 
@@ -1073,7 +1074,9 @@ pub struct Rule {
     /// 0 = allow, 1 = needs approval, 2 = block, 3 = time lock, 4 = spending
     /// limit.
     pub outcome: u8,
-    /// For "needs approval": how many approvals.
+    /// For "needs approval": how many approvals. For a single-payment limit
+    /// or a spending limit: who it is for, 0 for everyone or a member's
+    /// index plus one.
     pub approvals: u8,
     /// For "time lock": how long a payment waits after its last approval.
     pub delay_seconds: u32,

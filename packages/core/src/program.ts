@@ -163,6 +163,18 @@ export function periodEnd(period: SpendingPeriod, startMs: number): number {
 	return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
 }
 
+/**
+ * A limit for one member is stored in the rule's approvals number, which
+ * limits do not otherwise use: 0 for everyone, else the member's index plus 1.
+ */
+function memberToProgram(member: number | undefined): number {
+	return member === undefined ? 0 : member + 1;
+}
+
+function memberFromProgram(approvals: number): { member?: number } {
+	return approvals > 0 ? { member: approvals - 1 } : {};
+}
+
 export function ruleToProgram(rule: RuleTemplate) {
 	const base = {
 		name: textToBytes32(rule.name),
@@ -185,6 +197,7 @@ export function ruleToProgram(rule: RuleTemplate) {
 				kind: KIND_AMOUNT_ABOVE,
 				chains: chainMask(Object.keys(rule.limits) as Chain[]),
 				outcome: OUTCOME_CODE.block,
+				approvals: memberToProgram(rule.member),
 				limits: limitsToBase(rule.limits),
 			};
 		case 'approval-over-threshold':
@@ -211,6 +224,7 @@ export function ruleToProgram(rule: RuleTemplate) {
 				kind: KIND_EVERY_PAYMENT,
 				chains: chainMask(Object.keys(rule.limits) as Chain[]),
 				outcome: OUTCOME_SPENDING_LIMIT,
+				approvals: memberToProgram(rule.member),
 				period_seconds: periodToProgram(rule.period),
 				limits: limitsToBase(rule.limits),
 			};
@@ -226,7 +240,13 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 		return { template: 'approved-recipients-only', name, chains: chainsOf(r.chains) };
 	}
 	if (r.outcome === OUTCOME_SPENDING_LIMIT) {
-		return { template: 'spending-limit', name, limits: limitsFromBase(r.chains, r.limits), period: periodFromProgram(r.period_seconds) };
+		return {
+			template: 'spending-limit',
+			name,
+			limits: limitsFromBase(r.chains, r.limits),
+			period: periodFromProgram(r.period_seconds),
+			...memberFromProgram(r.approvals),
+		};
 	}
 	if (r.outcome === OUTCOME_TIME_LOCK) {
 		return { template: 'time-lock', name, thresholds: limitsFromBase(r.chains, r.limits), delaySeconds: r.delay_seconds };
@@ -239,7 +259,7 @@ export function ruleFromProgram(r: Decoded): RuleTemplate {
 			approvals: r.approvals,
 		};
 	}
-	return { template: 'per-payment-limit', name, limits: limitsFromBase(r.chains, r.limits) };
+	return { template: 'per-payment-limit', name, limits: limitsFromBase(r.chains, r.limits), ...memberFromProgram(r.approvals) };
 }
 
 export function recipientToProgram(r: ApprovedRecipient) {
@@ -261,14 +281,23 @@ function recipientFromProgram(r: Decoded): ApprovedRecipient {
 /**
  * What the rules program will decide for a payment, computed the same way
  * (first matching rule decides; time locks and spending limits apply on
- * top). A preview only: the program decides.
+ * top). `requestedBy` is the index of the member asking: one member's
+ * limits apply only to that member's requests. A preview only: the program
+ * decides.
  */
-export function previewDecision(org: Organization, chain: Chain, to: string, amount: bigint, now = Date.now()): RuleDecision {
-	const first = firstMatch(org, chain, to, amount);
+export function previewDecision(
+	org: Organization,
+	requestedBy: number | null,
+	chain: Chain,
+	to: string,
+	amount: bigint,
+	now = Date.now(),
+): RuleDecision {
+	const first = firstMatch(org, requestedBy, chain, to, amount);
 	if (first.outcome === 'block') return first;
 	// Spending limits apply to every payment the other rules let through.
 	for (const s of org.spending) {
-		if (s.chain !== chain) continue;
+		if (s.chain !== chain || (s.member !== null && s.member !== requestedBy)) continue;
 		const running = s.periodEndsAt !== null && s.periodEndsAt > now;
 		const left = running ? toBaseUnits(chain, s.left) : toBaseUnits(chain, s.limit);
 		if (amount > left) {
@@ -285,7 +314,7 @@ export function previewDecision(org: Organization, chain: Chain, to: string, amo
 	return first;
 }
 
-function firstMatch(org: Organization, chain: Chain, to: string, amount: bigint): RuleDecision {
+function firstMatch(org: Organization, requestedBy: number | null, chain: Chain, to: string, amount: bigint): RuleDecision {
 	if (org.frozen) {
 		return { outcome: 'block', ruleName: 'Payments are frozen', ruleIndex: null, approvalsNeeded: 0, timeLock: null, spendingLimit: null };
 	}
@@ -296,6 +325,7 @@ function firstMatch(org: Organization, chain: Chain, to: string, amount: bigint)
 	};
 	const matches = (rule: RuleTemplate) => {
 		const p = ruleToProgram(rule);
+		if (rule.template === 'per-payment-limit' && rule.member !== undefined && rule.member !== requestedBy) return false;
 		if (!(p.chains & (1 << CHAIN_INDEX[chain]))) return false;
 		return p.kind === KIND_RECIPIENT_NOT_APPROVED
 			? !org.recipients.some((r) => r.chain === chain && sameBytes(r))
@@ -379,6 +409,7 @@ export function orgFromProgram(
 			spending.push({
 				ruleIndex,
 				ruleName: bytes32ToText(rule.name),
+				member: rule.approvals > 0 ? rule.approvals - 1 : null,
 				chain,
 				limit: fromBaseUnits(chain, limit),
 				spent: fromBaseUnits(chain, spent),
