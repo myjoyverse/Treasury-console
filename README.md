@@ -273,7 +273,7 @@ phone (passkey) ──┘                       └── ika devnet pre-alpha �
 - Bitcoin payments use at most four of the wallet's coins.
 - An Ethereum transfer that the network puts in a block and rejects shows as
   failed, with a link to it. The coins stay in the treasury; the network keeps
-  the fee. Bitcoin and Ethereum payments show as sent once the network accepts
-  them, before they are in a block.
+  the fee. A Bitcoin payment shows as sent once the network accepts it,
+  before it is in a block.
 - Network fees are capped (0.005 ETH, 50,000 satoshis); while fees are higher,
   payment requests on that network are refused.
