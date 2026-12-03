@@ -30,6 +30,7 @@ use ika_dwallet_anchor::{DWalletContext, ID as IKA_PROGRAM_ID};
 
 pub mod messages;
 pub mod passkey;
+pub mod price;
 pub mod rules;
 
 use messages::{BtcInput, BtcOutput, EthTransfer};
@@ -214,7 +215,7 @@ pub mod treasury_rules {
             rules::validate(org, rule, approvers)?;
         }
         // A spending limit keeps its running total when the rules are saved
-        // again, as long as its name, period and member are unchanged.
+        // again, as long as its name, period, member and unit are unchanged.
         let old_rules = org.rules;
         let old_count = org.rule_count as usize;
         let old_spending = org.spending;
@@ -230,6 +231,7 @@ pub mod treasury_rules {
                     && o.name == rule.name
                     && o.period_seconds == rule.period_seconds
                     && o.approvals == rule.approvals
+                    && o.delay_seconds == rule.delay_seconds
             });
             if let Some(j) = same {
                 org.spending[i] = old_spending[j];
@@ -355,6 +357,8 @@ pub mod treasury_rules {
     /// Ask to pay. The rules decide at once: the payment is ready, needs
     /// approval, or is blocked. A blocked payment is kept, with the rule
     /// that blocked it, so the history shows it.
+    /// Ask to pay. When a limit in dollars covers the payment, the first
+    /// extra account is the Pyth price account for the coin.
     pub fn propose_payment(ctx: Context<ProposePayment>, args: ProposeArgs) -> Result<()> {
         let org = &mut ctx.accounts.org;
         let proposer = member_index(org, &ctx.accounts.proposer.key())
@@ -411,27 +415,49 @@ pub mod treasury_rules {
         }
 
         let now = Clock::get()?.unix_timestamp;
-        let mut decision: Decision = evaluate(org, proposer, args.chain, &recipient, recipient_len, args.amount);
-        let lock = rules::time_lock(org, proposer, args.chain, &recipient, recipient_len, args.amount);
+        // The payment's worth in dollars, when a Pyth price account came
+        // with the request and its price is recent enough.
+        let dollars = match ctx.remaining_accounts.first() {
+            Some(account) => {
+                let data = account.try_borrow_data()?;
+                match price::read(&data, account.owner, args.chain, now)? {
+                    Some(p) => Some(price::dollars(args.chain, args.amount, &p)?),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        let worth = rules::Worth { amount: args.amount, dollars };
+        let mut decision: Decision = evaluate(org, proposer, args.chain, &recipient, recipient_len, &worth);
+        let lock = rules::time_lock(org, proposer, args.chain, &recipient, recipient_len, &worth);
         // Spending limits apply to every payment the other rules let through.
         let mut limit_left = 0u128;
-        let mut limit_resets_at = 0i64;
+        let mut limit_resets_at = if decision.no_price { rules::NO_PRICE } else { 0i64 };
         let mut spend_mask = 0u8;
         if decision.outcome != rules::OUTCOME_BLOCK {
-            match rules::over_limit(org, proposer, args.chain, args.amount, now) {
+            match rules::over_limit(org, proposer, args.chain, &worth, now) {
                 Some(over) => {
                     decision = Decision {
                         outcome: rules::OUTCOME_BLOCK,
                         rule_index: over.rule_index,
                         rule_name: over.rule_name,
                         approvals_needed: 0,
+                        no_price: over.resets_at == rules::NO_PRICE,
                     };
                     limit_left = over.left;
                     limit_resets_at = over.resets_at;
                 }
                 // Counted from the request, so payments still waiting for
                 // approval or in a time lock already use up the limit.
-                None => spend_mask = rules::count_spending(org, proposer, args.chain, args.amount, now)?,
+                None => {
+                    spend_mask = rules::count_spending(org, proposer, args.chain, &worth, now)?;
+                    // Kept for giving the dollars back if it is rejected or cancelled.
+                    let counted_in_dollars = (0..MAX_RULES)
+                        .any(|i| spend_mask & (1u8 << i) != 0 && rules::in_dollars(&org.rules[i]));
+                    if counted_in_dollars {
+                        limit_left = dollars.ok_or(TreasuryError::NoRecentPrice)?;
+                    }
+                }
             }
         }
 
@@ -1079,6 +1105,8 @@ pub struct Rule {
     /// index plus one.
     pub approvals: u8,
     /// For "time lock": how long a payment waits after its last approval.
+    /// For a single-payment limit or a spending limit: 1 when its amounts
+    /// are in millionths of a dollar, 0 when they are in the coin's units.
     pub delay_seconds: u32,
     /// For "spending limit": the length of a period, or 1, 2 or 3 for a
     /// calendar day, week or month in UTC.
@@ -1223,7 +1251,10 @@ pub struct Payment {
     /// The organization's `rules_version` when the payment was requested.
     pub rules_version: u64,
     /// When a spending limit blocked it: how much was left in the period,
-    /// and when the period ends (0 when no period was running).
+    /// and when the period ends (0 when no period was running, -1 when a
+    /// limit in dollars blocked it for want of a recent price). For a payment
+    /// counted under a limit in dollars: its worth at the request, in
+    /// millionths of a dollar.
     pub limit_left: u128,
     pub limit_resets_at: i64,
 }
@@ -1399,6 +1430,10 @@ pub enum TreasuryError {
     ChallengeMismatch,
     #[msg("Arithmetic overflow")]
     Overflow,
+    #[msg("This is not a verified Pyth price for this coin")]
+    NotAPythPrice,
+    #[msg("A limit in dollars needs a recent price")]
+    NoRecentPrice,
     #[msg("The payment's time lock has not ended")]
     TimeLocked,
     #[msg("Only an approved payment that has not been sent can be cancelled")]

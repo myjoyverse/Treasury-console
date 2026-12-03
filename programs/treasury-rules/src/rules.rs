@@ -104,6 +104,40 @@ pub struct Decision {
     pub rule_index: u8,
     pub rule_name: [u8; NAME_LEN],
     pub approvals_needed: u8,
+    /// A limit in dollars blocked the payment because there was no price
+    /// recent enough to value it.
+    pub no_price: bool,
+}
+
+/// A limit in dollars keeps this in `delay_seconds`, which limits do not
+/// otherwise use. Its `limits` are then in millionths of a dollar.
+pub const UNIT_DOLLARS: u32 = 1;
+
+/// `limit_resets_at` on a payment that a dollar limit blocked for want of a
+/// recent price.
+pub const NO_PRICE: i64 = -1;
+
+/// What a payment is worth: in its coin's smallest unit, and in millionths
+/// of a dollar when there is a recent price for the coin.
+#[derive(Clone, Copy)]
+pub struct Worth {
+    pub amount: u128,
+    pub dollars: Option<u128>,
+}
+
+/// Whether a limit is in dollars.
+pub fn in_dollars(rule: &Rule) -> bool {
+    is_limit(rule) && rule.delay_seconds == UNIT_DOLLARS
+}
+
+/// The payment's worth in the unit the rule counts in; None when the rule
+/// is in dollars and there is no recent price.
+fn worth_for(rule: &Rule, worth: &Worth) -> Option<u128> {
+    if in_dollars(rule) {
+        worth.dollars
+    } else {
+        Some(worth.amount)
+    }
 }
 
 fn name(text: &[u8]) -> [u8; NAME_LEN] {
@@ -153,6 +187,8 @@ pub fn validate(org: &Org, rule: &Rule, approvers: u8) -> Result<()> {
             rule.delay_seconds >= MIN_DELAY_SECONDS && rule.delay_seconds <= MAX_DELAY_SECONDS,
             TreasuryError::InvalidRule
         );
+    } else if is_limit(rule) {
+        require!(rule.delay_seconds == 0 || rule.delay_seconds == UNIT_DOLLARS, TreasuryError::InvalidRule);
     } else {
         require!(rule.delay_seconds == 0, TreasuryError::InvalidRule);
     }
@@ -194,32 +230,35 @@ fn is_approved_recipient(org: &Org, chain: u8, recipient: &[u8; ADDRESS_LEN], le
         .any(|r| r.chain == chain && r.len as usize == len && r.address[..len] == recipient[..len])
 }
 
-fn matches(org: &Org, rule: &Rule, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> bool {
+fn matches(org: &Org, rule: &Rule, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, worth: &Worth) -> bool {
     if rule.chains & (1u8 << chain) == 0 || !applies_to(rule, proposer) {
         return false;
     }
     match rule.kind {
-        KIND_AMOUNT_ABOVE => amount > rule.limits[chain as usize],
+        // A dollar limit with no recent price stops the payment: it cannot
+        // tell that the payment is under the limit.
+        KIND_AMOUNT_ABOVE => worth_for(rule, worth).map_or(true, |w| w > rule.limits[chain as usize]),
         KIND_RECIPIENT_NOT_APPROVED => !is_approved_recipient(org, chain, recipient, len),
         KIND_EVERY_PAYMENT => true,
         _ => false,
     }
 }
 
-pub fn evaluate(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> Decision {
+pub fn evaluate(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, worth: &Worth) -> Decision {
     if org.frozen {
         return Decision {
             outcome: OUTCOME_BLOCK,
             rule_index: FROZEN_RULE,
             rule_name: name(b"Payments are frozen"),
             approvals_needed: 0,
+            no_price: false,
         };
     }
     for (i, rule) in org.rules.iter().take(org.rule_count as usize).enumerate() {
         if rule.outcome >= OUTCOME_TIME_LOCK {
             continue;
         }
-        if matches(org, rule, proposer, chain, recipient, len, amount) {
+        if matches(org, rule, proposer, chain, recipient, len, worth) {
             return Decision {
                 outcome: rule.outcome,
                 rule_index: i as u8,
@@ -229,6 +268,7 @@ pub fn evaluate(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN
                 } else {
                     0
                 },
+                no_price: rule.kind == KIND_AMOUNT_ABOVE && worth_for(rule, worth).is_none(),
             };
         }
     }
@@ -237,6 +277,7 @@ pub fn evaluate(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN
         rule_index: NO_RULE,
         rule_name: name(b"No rule matched"),
         approvals_needed: 0,
+        no_price: false,
     }
 }
 
@@ -247,10 +288,10 @@ pub struct TimeLock {
 }
 
 /// The longest time lock that applies to this payment, if any.
-pub fn time_lock(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, amount: u128) -> Option<TimeLock> {
+pub fn time_lock(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LEN], len: usize, worth: &Worth) -> Option<TimeLock> {
     let mut best: Option<TimeLock> = None;
     for (i, rule) in org.rules.iter().take(org.rule_count as usize).enumerate() {
-        if rule.outcome != OUTCOME_TIME_LOCK || !matches(org, rule, proposer, chain, recipient, len, amount) {
+        if rule.outcome != OUTCOME_TIME_LOCK || !matches(org, rule, proposer, chain, recipient, len, worth) {
             continue;
         }
         if best.as_ref().map_or(true, |b| rule.delay_seconds > b.delay_seconds) {
@@ -266,9 +307,10 @@ pub fn time_lock(org: &Org, proposer: u8, chain: u8, recipient: &[u8; ADDRESS_LE
 pub struct OverLimit {
     pub rule_index: u8,
     pub rule_name: [u8; NAME_LEN],
-    /// How much can still be spent in the current period.
+    /// How much can still be spent in the current period, in the rule's unit.
     pub left: u128,
-    /// When the current period ends; 0 when no period is running.
+    /// When the current period ends; 0 when no period is running, and
+    /// `NO_PRICE` when a dollar limit had no recent price.
     pub resets_at: i64,
 }
 
@@ -291,12 +333,15 @@ fn period_end(org: &Org, index: usize, chain: usize, now: i64) -> i64 {
 }
 
 /// The first spending limit this payment would break, if any. Changes nothing.
-pub fn over_limit(org: &Org, proposer: u8, chain: u8, amount: u128, now: i64) -> Option<OverLimit> {
+pub fn over_limit(org: &Org, proposer: u8, chain: u8, worth: &Worth, now: i64) -> Option<OverLimit> {
     let c = chain as usize;
     for (i, rule) in org.rules.iter().take(org.rule_count as usize).enumerate() {
         if !covers(rule, proposer, chain) {
             continue;
         }
+        let Some(amount) = worth_for(rule, worth) else {
+            return Some(OverLimit { rule_index: i as u8, rule_name: rule.name, left: 0, resets_at: NO_PRICE });
+        };
         let end = period_end(org, i, c, now);
         let spent = if end == 0 { 0 } else { org.spending[i].spent[c] };
         let left = rule.limits[c].saturating_sub(spent);
@@ -310,13 +355,14 @@ pub fn over_limit(org: &Org, proposer: u8, chain: u8, amount: u128, now: i64) ->
 /// Count a payment toward every spending limit that covers it: the limits
 /// for everyone, and the requester's personal ones. Returns one
 /// bit per rule it was counted under.
-pub fn count_spending(org: &mut Org, proposer: u8, chain: u8, amount: u128, now: i64) -> Result<u8> {
+pub fn count_spending(org: &mut Org, proposer: u8, chain: u8, worth: &Worth, now: i64) -> Result<u8> {
     let c = chain as usize;
     let mut mask = 0u8;
     for i in 0..(org.rule_count as usize).min(MAX_RULES) {
         if !covers(&org.rules[i], proposer, chain) {
             continue;
         }
+        let amount = worth_for(&org.rules[i], worth).ok_or(TreasuryError::NoRecentPrice)?;
         if period_end(org, i, c, now) == 0 {
             // A new period: from this payment, or the calendar period it falls in.
             org.spending[i].started_at[c] = period_start(org.rules[i].period_seconds, now);
@@ -340,9 +386,11 @@ pub fn return_spending(org: &mut Org, payment: &mut Payment) {
             if payment.spend_mask & (1u8 << i) == 0 {
                 continue;
             }
+            // A dollar limit gets back the dollars it counted at the request.
+            let counted = if in_dollars(&org.rules[i]) { payment.limit_left } else { payment.amount };
             let window = &mut org.spending[i];
             if window.started_at[c] <= payment.created_at {
-                window.spent[c] = window.spent[c].saturating_sub(payment.amount);
+                window.spent[c] = window.spent[c].saturating_sub(counted);
             }
         }
     }
