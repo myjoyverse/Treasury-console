@@ -88,7 +88,8 @@ app.get(
 app.get('/api/balances', route(() => treasury.balances()));
 app.get('/api/payments', route(() => treasury.payments()));
 app.get('/api/history', route(() => treasury.history()));
-app.post('/api/check', route((req) => treasury.checkPayment(req.body.draft as PaymentDraft)));
+app.get('/api/coin-prices', route(() => treasury.coinPrices()));
+app.post('/api/check', route((req) => treasury.checkPayment(req.body.draft as PaymentDraft, typeof req.body.member === 'string' ? req.body.member : null)));
 
 // ── Member actions: prepare, sign in the browser, submit ──
 

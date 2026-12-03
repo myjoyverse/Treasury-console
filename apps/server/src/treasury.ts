@@ -14,6 +14,8 @@ import {
 	bitcoin as btc,
 	type Balance,
 	CHAIN_BY_INDEX,
+	CHAINS,
+	type CoinPrice,
 	type Chain,
 	ethereum as eth,
 	fromBaseUnits,
@@ -24,6 +26,7 @@ import {
 	type PaymentDraft,
 	program as P,
 	type RuleDecision,
+	type RuleTemplate,
 	solana as sol,
 	SYMBOL,
 	toBaseUnits,
@@ -39,10 +42,19 @@ import { accountData, confirm, send } from './solana.ts';
 
 const SIGNATURE_VOUCHER_DIGEST_OFFSET = 34;
 
+/** A transfer the network put in a block and rejected. Sending it again cannot help. */
+class Rejected extends Error {
+	constructor(readonly txid: string) {
+		super('The Ethereum network rejected the transfer, so the coins did not move. The network fee was still charged.');
+	}
+}
+
 interface SentRecord {
 	txid: string | null;
 	error: string | null;
 	attempts: number;
+	/** The transfer the network rejected, when that is why it failed. */
+	rejectedTxid?: string;
 	/** When it was sent, in milliseconds. */
 	at?: number;
 }
@@ -193,6 +205,7 @@ export class Treasury {
 			} else if (s?.error && s.attempts >= 3) {
 				p.status = 'failed';
 				p.error = s.error;
+				if (s.rejectedTxid) p.explorerUrl = eth.ethExplorerUrl(s.rejectedTxid);
 			} else if (s?.error) {
 				p.error = s.error;
 			}
@@ -258,10 +271,38 @@ export class Treasury {
 		return out.sort((a, b) => b.at - a.at);
 	}
 
-	async checkPayment(draft: PaymentDraft): Promise<RuleDecision> {
+	/**
+	 * The coin's dollar price from the account Pyth keeps on devnet, read
+	 * the way the rules program reads it. Null when there is none.
+	 */
+	async pythPrice(chain: Chain): Promise<P.PythPrice | null> {
+		const info = await this.connection.getAccountInfo(P.pythPriceAccount(chain), 'confirmed');
+		return info ? P.decodePythPrice(chain, info.owner, info.data) : null;
+	}
+
+	/** Each coin's dollar price as dollar limits would use it right now. */
+	async coinPrices(): Promise<CoinPrice[]> {
+		const out: CoinPrice[] = [];
+		for (const chain of CHAINS) {
+			const price = await this.pythPrice(chain);
+			if (!price) continue;
+			out.push({
+				chain,
+				usd: P.priceInDollars(price),
+				publishedAt: price.publishedAt * 1000,
+				fresh: P.priceIsFresh(price, Math.floor(Date.now() / 1000)),
+			});
+		}
+		return out;
+	}
+
+	/** What the rules would decide if the member with this key asked for the payment. */
+	async checkPayment(draft: PaymentDraft, memberKey: string | null): Promise<RuleDecision> {
 		const org = await this.organization();
 		if (!org) throw new Error('Create the organization first');
-		return P.previewDecision(org, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount));
+		const member = org.members.find((m) => m.key === memberKey);
+		const price = P.needsPrice(org.rules, draft.chain) ? await this.pythPrice(draft.chain) : null;
+		return P.previewDecision(org, member?.index ?? null, draft.chain, draft.to, toBaseUnits(draft.chain, draft.amount), Date.now(), price);
 	}
 
 	// ── Member actions: prepare, the member signs, then submit ──
@@ -381,19 +422,33 @@ export class Treasury {
 		let btcFee;
 		if (draft.chain === 'ethereum') {
 			const fees = await data.ethFees(this.e.sepoliaRpc);
-			const cap = 5_000_000_000_000_000n / eth.ETH_TRANSFER_GAS;
+			const from = eth.ethereumAddress(Uint8Array.from(this.dWallet('SECP256K1').dWallet.publicKey));
+			let gasLimit: bigint;
+			try {
+				gasLimit = await data.ethTransferGas(this.e.sepoliaRpc, from, draft.to.trim(), amount);
+			} catch (err) {
+				// The network refuses to estimate a transfer the wallet cannot afford.
+				throw new Error(/insufficient funds/i.test((err as Error).message) ? 'The treasury does not hold enough ETH for this payment and its network fee.' : (err as Error).message);
+			}
+			if (gasLimit > eth.ETH_MAX_GAS) throw new Error('This transfer needs more network fee units than the rules allow.');
+			const cap = eth.ETH_FEE_CAP_WEI / gasLimit;
 			ethArgs = {
 				chainId: eth.SEPOLIA_CHAIN_ID,
 				maxPriorityFeePerGas: fees.maxPriorityFeePerGas < cap ? fees.maxPriorityFeePerGas : cap,
 				maxFeePerGas: fees.maxFeePerGas < cap ? fees.maxFeePerGas : cap,
-				gasLimit: eth.ETH_TRANSFER_GAS,
+				gasLimit,
 			};
 		}
 		if (draft.chain === 'bitcoin') {
 			const rate = await data.btcFeeRate(this.e.mempoolApi);
 			btcFee = BigInt(Math.min(50_000, rate * data.btcVbytes(2)));
 		}
+		// A limit in dollars needs the coin's price. The rules program checks
+		// that it is Pyth's and recent; an old one blocks the payment.
+		const rules: RuleTemplate[] = org.rules.slice(0, org.rule_count).map(P.ruleFromProgram);
+		const price = P.needsPrice(rules, draft.chain) && (await this.pythPrice(draft.chain)) ? P.pythPriceAccount(draft.chain) : undefined;
 		const { payment, instruction } = P.ix.proposePayment(this.programId, {
+			price,
 			org: address,
 			paymentIndex: BigInt(org.payment_count.toString()),
 			wallet,
@@ -466,7 +521,10 @@ export class Treasury {
 					// The network's clock can trail ours by a few seconds: try again next round.
 					if (message.includes('TimeLocked')) continue;
 					console.error(`payment ${id}:`, err);
-					sent[id] = { txid: null, error: message.split('\n')[0], attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
+					sent[id] =
+						err instanceof Rejected
+							? { txid: null, error: message, attempts: 3, rejectedTxid: err.txid, at: Date.now() }
+							: { txid: null, error: message.split('\n')[0], attempts: (record?.attempts ?? 0) + 1, at: Date.now() };
 				}
 				writeJson(paths.sent, sent);
 			}
@@ -546,7 +604,15 @@ export class Treasury {
 			messages = [eth.ethTransferMessage(tx)];
 			assemble = ([s]) => {
 				const raw = eth.ethSignedTransaction(tx, s);
-				return { raw, send: () => data.ethBroadcast(this.e.sepoliaRpc, raw) };
+				return {
+					raw,
+					send: async () => {
+						const hash = await data.ethBroadcast(this.e.sepoliaRpc, raw);
+						// In a block but reverted: the coins did not move, and the network keeps the fee.
+						if ((await data.ethSucceeded(this.e.sepoliaRpc, hash)) === false) throw new Rejected(hash);
+						return hash;
+					},
+				};
 			};
 		} else {
 			const inputs: btc.BtcInput[] = p.btc_inputs.slice(0, p.btc_input_count).map((i: { txid: number[]; vout: number; value: { toString(): string } }) => ({

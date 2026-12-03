@@ -136,7 +136,12 @@ export function Overview() {
 						<tbody>
 							{org.spending.map((s) => (
 								<tr key={`${s.ruleIndex}:${s.chain}`}>
-									<td>{s.ruleName}</td>
+									<td>
+										{s.ruleName}
+										{s.member !== null && (
+											<div className="small muted">Only payments {org.members[s.member]?.name ?? 'one person'} asks for</div>
+										)}
+									</td>
 									<td>{chainName(s.chain)}</td>
 									<td className="small muted">
 										<SpendingUsed status={s} />

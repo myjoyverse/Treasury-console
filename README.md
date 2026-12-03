@@ -184,9 +184,15 @@ network over a period: for example, at most 1 SOL per day. The single-payment
 limit checks one payment at a time; this one adds them up. For a quick try,
 pick the 5-minute period.
 
+The period is one of two kinds:
+
+- **A calendar day, week or month.** It is counted in UTC, and a week starts
+  on Monday. A calendar day therefore ends at midnight UTC, which is not
+  midnight where you are unless you are on UTC.
+- **A fixed length from the first payment** (1, 7 or 30 days). It starts with
+  the first payment counted in it.
+
 - Each network has its own total, in that network's coin.
-- A period starts with the first payment counted in it and lasts 1, 7 or 30
-  days from then. It does not follow calendar days or months.
 - A payment counts from the moment it is requested, so payments waiting for
   approval or in a time lock already use up the limit. A rejected or cancelled
   payment gives its amount back. Blocked payments never count.
@@ -197,10 +203,68 @@ pick the 5-minute period.
 - A blocked payment's page names the rule, says how much is left and when the
   period ends. The Overview and the Rules page show how much of each limit is
   used.
-- Saving the rules again keeps a limit's running total, as long as its name
-  and period are unchanged. Renaming it or changing its period starts it from
-  zero. A payment requested before the rules were saved gives nothing back
+- Saving the rules again keeps a limit's running total, as long as its name,
+  period and person are unchanged. Changing any of them starts it from zero. A payment requested before the rules were saved gives nothing back
   when it is later rejected or cancelled.
+
+### Limits for one person
+
+The two limits, **Limit per payment** and **Spending limit per period**, each
+have a blank for whose requests they apply to: **anyone**, or one named
+person. With a person picked, the limit looks only at payments that person
+asks for.
+
+- "Asks for" means the person who files the payment request. Who approves it
+  does not matter: a payment Sam asks for counts against Sam's limit even when
+  Alex approves it, and a payment Alex asks for never counts against Sam's.
+- Only admins and approvers can be picked, because auditors cannot ask for
+  payments.
+- A limit per payment for one person is checked in the list's order like any
+  other rule, so place it above a rule that would decide first. A spending
+  limit for one person applies on top of the other rules, and next to a
+  spending limit for everyone: both must have room.
+- A limit for one person does not limit the team. Two people with 1 SOL a day
+  each can pay out 2 SOL a day together; add a limit for anyone to cap the
+  total.
+- Changing the person on a spending limit starts it from zero: one person's
+  total is never handed to another.
+
+### Limits in dollars
+
+The two limits can be counted in **US dollars** where they are otherwise in
+each coin's own unit. Pick "US dollars" at the end of the rule's sentence and
+fill in a dollar amount per network. Switching the unit clears the amounts,
+so that 10 SOL never turns into 10 dollars by itself.
+
+How a payment gets its dollar value:
+
+- The price comes from Pyth, a network that publishes signed prices. Pyth
+  keeps a price for SOL, ETH and BTC in accounts on Solana devnet.
+- When a payment is requested, the console hands the coin's price account to
+  the rules program. The program accepts it only if Pyth's own program owns
+  the account, the price is marked fully verified, and it is the price of
+  the right coin. The console cannot make up a price.
+- The payment is valued once, at that moment, on the high side of the range
+  Pyth states for the price. Later price changes do not change what a
+  spending limit counted, and a cancelled payment gives back exactly the
+  dollars counted for it.
+- **A price over 10 minutes old is not used: the payment is blocked**, and
+  its page says so. The Rules page shows each price and its age.
+
+What to know before relying on it:
+
+- The limit is only as correct as the price. This prototype reads one price
+  source and does no checks of its own on it.
+- On devnet, Pyth updated the SOL and BTC prices every minute or so when
+  this was written (December 2026), and the ETH price was hours old. Until
+  that changes, payments on Ethereum under a dollar limit are blocked.
+  Limits in ETH are not affected.
+- Each network still has its own total. A dollar limit of $1,000 a day on
+  Solana and on Ethereum allows $2,000 a day in all.
+- The second-approval and waiting rules stay in coin units.
+- Not built: fetching a newer price from Pyth and placing it on devnet when
+  the one there is old. Pyth's price service needs an API key for that since
+  August 2026.
 
 ### Freeze
 
@@ -231,7 +295,7 @@ wallet.
 ## Tests
 
 ```sh
-npm run test:program   # the rules program: 32 offline tests, including one per rule flow, the time lock and the spending limit
+npm run test:program   # the rules program: 49 offline tests, including one per rule flow, the time lock, the spending limit, limits for one person and limits in dollars
 npm test               # shared code: the exact bytes each network signs
 npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w @treasury/server`
 ```
@@ -239,8 +303,9 @@ npm run test:devnet    # end to end on devnet, needs setup and `npm run start -w
 The devnet test creates an organization (or reuses it), sets the rules with a
 1-minute time lock, sends an allowed payment, approves a held one with a
 simulated passkey and checks it waits out the lock before it is sent, cancels
-one during its wait, runs into an hourly spending limit, and checks a blocked one and the history. It uses Solana only, because Ethereum and
-Bitcoin need faucet coins first.
+one during its wait, runs into an hourly spending limit, checks that one person's limits leave the other person alone, checks a blocked one, sets limits in dollars and runs into them with Pyth's live SOL price, and checks the history. Solana always runs. The same allowed, held and blocked payments also run on
+Ethereum and Bitcoin when the treasury holds enough faucet coins there
+(about 0.014 ETH and 0.00017 BTC), and are skipped otherwise.
 
 ## How it fits together
 
@@ -268,7 +333,12 @@ phone (passkey) ──┘                       └── ika devnet pre-alpha �
 - Not secure: the ika pre-alpha can sign anything, the backend holds the test
   keys, and whoever holds the backend's key can replace the rules program.
 - One organization per setup; each wallet can belong to one organization.
-- Native coins only (SOL, ETH, BTC). Limits are in coin units.
+- Native coins only (SOL, ETH, BTC). Limits are in coin units or in dollars;
+  dollar limits depend on one price source (see Limits in dollars).
 - Bitcoin payments use at most four of the wallet's coins.
+- An Ethereum transfer that the network puts in a block and rejects shows as
+  failed, with a link to it. The coins stay in the treasury; the network keeps
+  the fee. A Bitcoin payment shows as sent once the network accepts it,
+  before it is in a block.
 - Network fees are capped (0.005 ETH, 50,000 satoshis); while fees are higher,
   payment requests on that network are refused.

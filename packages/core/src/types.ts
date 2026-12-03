@@ -35,7 +35,8 @@ export interface ApprovedRecipient {
 
 /**
  * A rule as a finance lead sets it up. Amounts are decimal strings in each
- * coin's own unit, such as "0.5" for half an ETH.
+ * coin's own unit, such as "0.5" for half an ETH. The two limits can instead
+ * be in US dollars, such as "250" or "99.50": see `LimitUnit`.
  */
 export type RuleTemplate =
 	| {
@@ -47,6 +48,13 @@ export type RuleTemplate =
 			template: 'per-payment-limit';
 			name: string;
 			limits: Partial<Record<Chain, string>>;
+			/**
+			 * Whose requests the limit applies to: a member's index. Left out, it
+			 * applies to everyone.
+			 */
+			member?: number;
+			/** Left out, the limits are in each coin's own unit. */
+			unit?: 'usd';
 	  }
 	| {
 			template: 'approval-over-threshold';
@@ -69,15 +77,48 @@ export type RuleTemplate =
 	| {
 			/**
 			 * The most that can be paid out on a network per period, counted over
-			 * every payment. A period starts with the first payment counted in it.
-			 * Like time locks, spending limits add to the other rules.
+			 * every payment. Like time locks, spending limits add to the other rules.
 			 */
 			template: 'spending-limit';
 			name: string;
 			limits: Partial<Record<Chain, string>>;
-			/** From 60 seconds to 30 days. */
-			periodSeconds: number;
+			period: SpendingPeriod;
+			/**
+			 * Whose requests the limit counts: a member's index. Left out, it
+			 * counts everyone's.
+			 */
+			member?: number;
+			/** Left out, the limits are in each coin's own unit. */
+			unit?: 'usd';
 	  };
+
+/**
+ * What a limit's amounts are in. A limit in US dollars values each payment
+ * with the coin's price at the moment it is requested, and blocks the
+ * payment when there is no price from the last ten minutes.
+ */
+export type LimitUnit = 'coin' | 'usd';
+
+/** A price older than this is not used for a dollar limit, in seconds. */
+export const PRICE_MAX_AGE_SECONDS = 600;
+
+/** A coin's dollar price as the rules program would read it right now. */
+export interface CoinPrice {
+	chain: Chain;
+	/** Dollars per whole coin, on the high side of the price's stated error. */
+	usd: number;
+	/** When the price was published (milliseconds). */
+	publishedAt: number;
+	/** Whether it is recent enough for the rules to use. */
+	fresh: boolean;
+}
+
+/**
+ * How long a spending limit counts for. A fixed period starts with the first
+ * payment counted in it and lasts 60 seconds to 30 days. A calendar period is
+ * a day, a week starting on Monday, or a month, in UTC.
+ */
+export type SpendingPeriod = { kind: 'fixed'; seconds: number } | { kind: 'calendar'; unit: 'day' | 'week' | 'month' };
 
 /** The shortest and longest time lock, in seconds. */
 export const TIME_LOCK_MIN_SECONDS = 60;
@@ -91,11 +132,15 @@ export const SPENDING_PERIOD_MAX_SECONDS = 30 * 24 * 60 * 60;
 export interface SpendingStatus {
 	ruleIndex: number;
 	ruleName: string;
+	/** The member whose requests this limit counts; null when it counts everyone's. */
+	member: number | null;
 	chain: Chain;
+	/** What `limit`, `spent` and `left` are in. */
+	unit: LimitUnit;
 	limit: string;
 	spent: string;
 	left: string;
-	periodSeconds: number;
+	period: SpendingPeriod;
 	/** When the running period ends (milliseconds); null when none is running. */
 	periodEndsAt: number | null;
 }
@@ -113,9 +158,15 @@ export interface RuleDecision {
 	timeLock: { seconds: number; ruleName: string } | null;
 	/**
 	 * Set when a spending limit blocks the payment: what is left in the
-	 * period, and when the period ends (null when no period is running).
+	 * period, in the limit's unit, and when the period ends (null when no
+	 * period is running).
 	 */
-	spendingLimit: { left: string; periodEndsAt: number | null } | null;
+	spendingLimit: { left: string; unit: LimitUnit; periodEndsAt: number | null } | null;
+	/**
+	 * A limit in dollars blocked the payment because there was no price from
+	 * the last ten minutes to value it with.
+	 */
+	noPrice: boolean;
 }
 
 export interface PaymentDraft {

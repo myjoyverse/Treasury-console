@@ -1,4 +1,4 @@
-import { CHAIN_LABEL, type Chain, type Payment, type PaymentStatus, type SpendingStatus, SYMBOL } from '@treasury/core';
+import { CHAIN_LABEL, type Chain, type LimitUnit, type Payment, type PaymentStatus, type SpendingStatus, SYMBOL } from '@treasury/core';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 
 /** Load something now and every `everyMs`; `reload` refreshes at once. */
@@ -79,6 +79,17 @@ export function StatusWord({ status }: { status: PaymentStatus }) {
 
 export function money(chain: Chain, amount: string | null) {
 	return amount === null ? '—' : `${amount} ${SYMBOL[chain]}`;
+}
+
+/** "$1,250" or "$99.50": a dollar amount, to the cent. */
+export function dollars(amount: string) {
+	const n = Number(amount);
+	return `$${n.toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`;
+}
+
+/** An amount of a limit, in the limit's unit: "0.5 SOL" or "$250". */
+export function limitMoney(unit: LimitUnit, chain: Chain, amount: string) {
+	return unit === 'usd' ? dollars(amount) : money(chain, amount);
 }
 
 export function chainName(chain: Chain) {
@@ -175,8 +186,10 @@ export function SpendingUsed({ status }: { status: SpendingStatus }) {
 	return (
 		<span>
 			{status.periodEndsAt === null
-				? `Nothing counted yet of ${money(status.chain, status.limit)}. The next payment starts a period of ${duration(status.periodSeconds)}.`
-				: `${status.spent} of ${money(status.chain, status.limit)} used, ${money(status.chain, status.left)} left. The period ends ${
+				? status.period.kind === 'calendar'
+					? `Nothing counted yet this calendar ${status.period.unit}, of ${limitMoney(status.unit, status.chain, status.limit)}.`
+					: `Nothing counted yet of ${limitMoney(status.unit, status.chain, status.limit)}. The next payment starts a period of ${duration(status.period.seconds)}.`
+				: `${status.unit === 'usd' ? dollars(status.spent) : status.spent} of ${limitMoney(status.unit, status.chain, status.limit)} used, ${limitMoney(status.unit, status.chain, status.left)} left. The period ends ${
 						left === 'now' ? 'any moment now' : `at ${when(status.periodEndsAt)} (${left})`
 					}.`}
 		</span>

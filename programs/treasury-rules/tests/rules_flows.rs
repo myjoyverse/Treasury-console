@@ -769,6 +769,26 @@ fn too_high_fees_are_refused() {
         propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).map(|_| ()),
         err_code(tr::TreasuryError::FeeTooHigh),
     );
+    // The gas limit is bounded, and the fee cap counts the whole gas limit:
+    // 250,000 gas at 30 gwei is 0.0075 ETH, over the 0.005 ETH cap.
+    for gas in [0, tr::ETH_MAX_GAS + 1, 250_000] {
+        let mut args = propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, 1000);
+        args.eth_gas_limit = gas;
+        expect_error(
+            propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).map(|_| ()),
+            err_code(tr::TreasuryError::FeeTooHigh),
+        );
+    }
+    // A transfer that needs more gas than the old fixed 21,000 is accepted
+    // while its whole fee stays under the cap.
+    let mut args = propose_args(tr::CHAIN_ETHEREUM, &ETH_RECIPIENT, 1000);
+    args.eth_gas_limit = 250_000;
+    args.eth_max_fee_per_gas = 10_000_000_000;
+    let payment = propose(&mut ctx, &o, &o.admin, &o.k1_wallet, args).unwrap();
+    let p: tr::Payment = read(&ctx, &payment);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.eth_gas_limit, 250_000);
+
     let mut args = propose_args(tr::CHAIN_BITCOIN, &btc_recipient_script(), 10_000);
     args.btc_fee = 60_000;
     expect_error(
@@ -1203,11 +1223,97 @@ fn spending_limits_come_after_the_rules_that_block() {
     assert_eq!(spent_sol(&ctx, &o), 0);
 }
 
+fn set_clock(ctx: &mut DWalletTestContext, unix_timestamp: i64) {
+    let seconds = unix_timestamp - now(ctx);
+    advance_clock(ctx, seconds);
+}
+
+#[test]
+fn a_calendar_day_limit_resets_at_midnight_utc() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_DAY)).unwrap();
+    // Thursday 3 December 2026, 23:00 UTC.
+    let midnight = 1_796_256_000;
+    set_clock(&mut ctx, midnight + 23 * HOUR as i64);
+    for _ in 0..3 {
+        assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_READY);
+    }
+    // The period is the calendar day, not 24 hours from the first payment.
+    let org: tr::Org = read(&ctx, &o.org);
+    assert_eq!(org.spending[3].started_at[0], midnight);
+    let p = pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_left, 3 * SOL / 10);
+    assert_eq!(p.limit_resets_at, midnight + DAY as i64);
+
+    // One second before midnight it still holds; at midnight a new day starts.
+    set_clock(&mut ctx, midnight + DAY as i64 - 1);
+    assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_BLOCKED);
+    set_clock(&mut ctx, midnight + DAY as i64);
+    assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_READY);
+    let org: tr::Org = read(&ctx, &o.org);
+    assert_eq!(org.spending[3].started_at[0], midnight + DAY as i64);
+    assert_eq!(org.spending[3].spent[0], 9 * SOL / 10);
+}
+
+#[test]
+fn calendar_week_and_month_limits_end_on_monday_and_on_the_first() {
+    // Thursday 3 December 2026, 15:00 UTC.
+    let thursday = 1_796_256_000 + 15 * HOUR as i64;
+    let monday = 1_796_256_000 + 4 * DAY as i64; // 7 December
+    let january = 1_796_256_000 + 29 * DAY as i64; // 1 January 2027
+
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_WEEK)).unwrap();
+    set_clock(&mut ctx, thursday);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    let p = pay_sol(&mut ctx, &o, 3 * SOL);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_resets_at, monday);
+    set_clock(&mut ctx, monday);
+    assert_eq!(pay_sol(&mut ctx, &o, 9 * SOL / 10).status, tr::STATUS_READY);
+    assert_eq!(spent_sol(&ctx, &o), 9 * SOL / 10);
+
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_MONTH)).unwrap();
+    set_clock(&mut ctx, thursday);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    let p = pay_sol(&mut ctx, &o, 3 * SOL);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_resets_at, january);
+    // A week later it is still December: the total carries on.
+    set_clock(&mut ctx, thursday + 7 * DAY as i64);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    assert_eq!(spent_sol(&ctx, &o), 18 * SOL / 10);
+    set_clock(&mut ctx, january);
+    pay_sol(&mut ctx, &o, 9 * SOL / 10);
+    assert_eq!(spent_sol(&ctx, &o), 9 * SOL / 10);
+}
+
+#[test]
+fn a_cancelled_payment_gives_back_only_within_its_calendar_day() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(tr::rules::PERIOD_CALENDAR_DAY)).unwrap();
+    add_rule(&mut ctx, &o, time_lock_rule(2 * DAY)).unwrap();
+    let midnight = 1_796_256_000;
+    set_clock(&mut ctx, midnight + 10 * HOUR as i64);
+    let first = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 9 * SOL / 10)).unwrap();
+    let second = propose(&mut ctx, &o, &o.admin, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, 8 * SOL / 10)).unwrap();
+    cancel_with_key(&mut ctx, &o, &o.carol, &first).unwrap();
+    assert_eq!(spent_sol(&ctx, &o), 8 * SOL / 10);
+    // The next day has its own total: yesterday's payment gives nothing back to it.
+    set_clock(&mut ctx, midnight + DAY as i64 + HOUR as i64);
+    pay_sol(&mut ctx, &o, 6 * SOL / 10);
+    cancel_with_key(&mut ctx, &o, &o.carol, &second).unwrap();
+    assert_eq!(spent_sol(&ctx, &o), 6 * SOL / 10);
+}
+
 #[test]
 fn spending_limit_rules_are_checked() {
     let (mut ctx, o) = setup();
     let invalid = err_code(tr::TreasuryError::InvalidRule);
-    for bad in [59, 30 * DAY + 1] {
+    // 1, 2 and 3 name calendar periods; anything else under a minute is refused.
+    for bad in [0, 4, 59, 30 * DAY + 1] {
         expect_error(add_rule(&mut ctx, &o, spending_rule(bad)), invalid);
     }
     // A covered network needs a limit above zero.
@@ -1224,4 +1330,317 @@ fn spending_limit_rules_are_checked() {
     expect_error(add_rule(&mut ctx, &o, not_a_limit), invalid);
     add_rule(&mut ctx, &o, spending_rule(60)).unwrap();
     add_rule(&mut ctx, &o, spending_rule(30 * DAY)).unwrap();
+}
+
+// ── Limits per person ──
+
+/// Bob is member 1: a personal limit stores his index plus one.
+const FOR_BOB: u8 = 2;
+
+fn pay_sol_as(ctx: &mut DWalletTestContext, o: &Org, who: &Keypair, amount: u128) -> tr::Payment {
+    let payment = propose(ctx, o, who, &o.sol_wallet, propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, amount)).unwrap();
+    read(ctx, &payment)
+}
+
+#[test]
+fn a_personal_single_payment_limit_applies_only_to_that_member() {
+    let (mut ctx, o) = setup();
+    add_rule(
+        &mut ctx,
+        &o,
+        tr::Rule {
+            kind: tr::rules::KIND_AMOUNT_ABOVE,
+            chains: 0b001,
+            outcome: tr::rules::OUTCOME_BLOCK,
+            approvals: FOR_BOB,
+            delay_seconds: 0,
+            period_seconds: 0,
+            limits: [SOL / 2, 0, 0],
+            name: name("Founder: 0.5 SOL per payment"),
+        },
+    )
+    .unwrap();
+
+    // Bob is over his own limit; the same payment from the admin goes through.
+    let p = pay_sol_as(&mut ctx, &o, &o.bob, 6 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(p.rule_name, name("Founder: 0.5 SOL per payment"));
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.admin, 6 * SOL / 10).status, tr::STATUS_READY);
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.carol, 6 * SOL / 10).status, tr::STATUS_READY);
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.bob, 4 * SOL / 10).status, tr::STATUS_READY);
+}
+
+#[test]
+fn a_personal_spending_limit_counts_only_that_members_requests() {
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(DAY)).unwrap(); // rule 3: 3 SOL a day, everyone
+    let mut bobs = spending_rule(DAY);
+    bobs.approvals = FOR_BOB;
+    bobs.chains = 0b001;
+    bobs.limits = [SOL, 0, 0];
+    bobs.name = name("Founder: 1 SOL a day");
+    add_rule(&mut ctx, &o, bobs).unwrap(); // rule 4
+    let spent = |ctx: &DWalletTestContext, rule: usize| {
+        let org: tr::Org = read(ctx, &o.org);
+        org.spending[rule].spent[0]
+    };
+
+    // Bob's request counts toward both limits; the admin's only toward everyone's.
+    let p = pay_sol_as(&mut ctx, &o, &o.bob, 6 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_READY);
+    assert_eq!(p.spend_mask, 0b11000);
+    let p = pay_sol_as(&mut ctx, &o, &o.admin, 9 * SOL / 10);
+    assert_eq!(p.spend_mask, 0b01000);
+    assert_eq!(spent(&ctx, 3), 15 * SOL / 10);
+    assert_eq!(spent(&ctx, 4), 6 * SOL / 10);
+
+    // Bob has 0.4 SOL left of his own limit, though everyone's has 1.5 left.
+    let p = pay_sol_as(&mut ctx, &o, &o.bob, 5 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 4);
+    assert_eq!(p.limit_left, 4 * SOL / 10);
+    // The admin and Carol are not held to Bob's limit.
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.carol, 9 * SOL / 10).status, tr::STATUS_READY);
+    // Everyone's limit still binds Bob: 0.6 left of it, so his 0.4 fits and 0.7 from the admin does not.
+    assert_eq!(pay_sol_as(&mut ctx, &o, &o.bob, 4 * SOL / 10).status, tr::STATUS_READY);
+    let p = pay_sol_as(&mut ctx, &o, &o.admin, 7 * SOL / 10);
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(spent(&ctx, 4), SOL);
+
+    // Handing the limit to Carol starts it from zero: Bob's total is not hers.
+    let org: tr::Org = read(&ctx, &o.org);
+    let mut rules: Vec<tr::Rule> = org.rules[..org.rule_count as usize].to_vec();
+    rules[4].approvals = 3;
+    admin_action(&mut ctx, &o, &o.admin, tr::instruction::SetRules { new_rules: rules }).unwrap();
+    assert_eq!(spent(&ctx, 4), 0);
+    // Everyone's limit keeps its total: 0.6 + 0.9 + 0.9 + 0.4.
+    assert_eq!(spent(&ctx, 3), 28 * SOL / 10);
+}
+
+#[test]
+fn personal_limit_rules_are_checked() {
+    let (mut ctx, o) = setup();
+    let invalid = err_code(tr::TreasuryError::InvalidRule);
+    let personal = |member_plus_one: u8| {
+        let mut rule = spending_rule(DAY);
+        rule.approvals = member_plus_one;
+        rule
+    };
+    // Members 0 to 3 exist; member 3 is the auditor, who cannot request payments.
+    expect_error(add_rule(&mut ctx, &o, personal(5)), invalid);
+    expect_error(add_rule(&mut ctx, &o, personal(4)), invalid);
+    add_rule(&mut ctx, &o, personal(3)).unwrap();
+    // Only limits can be personal.
+    let mut lock = time_lock_rule(HOUR);
+    lock.approvals = FOR_BOB;
+    expect_error(add_rule(&mut ctx, &o, lock), invalid);
+}
+
+// ── Limits in dollars ──
+
+/// A millionth of a dollar is the unit dollar limits are stored in.
+const USD: u128 = 1_000_000;
+const SOL_USD_FEED: &str = "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+const ETH_USD_FEED: &str = "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace";
+
+/// Put a Pyth price account in place, as Pyth's receiver program would
+/// leave it: `dollars` per coin, published `age` seconds ago.
+fn set_price(ctx: &mut DWalletTestContext, owner: &Pubkey, feed: &str, dollars: i64, age: i64) -> Pubkey {
+    let published = now(ctx) - age;
+    let mut data = vec![34, 241, 35, 99, 157, 126, 244, 205];
+    data.extend_from_slice(&[7u8; 32]);
+    data.push(1);
+    data.extend((0..32).map(|i| u8::from_str_radix(&feed[2 * i..2 * i + 2], 16).unwrap()));
+    data.extend_from_slice(&(dollars * 100_000_000).to_le_bytes());
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.extend_from_slice(&(-8i32).to_le_bytes());
+    data.extend_from_slice(&published.to_le_bytes());
+    data.resize(134, 0);
+    let address = pda(&[b"test-price", feed.as_bytes()[..32].as_ref(), owner.as_ref()]);
+    ctx.svm.set_account(pubkey_to_address(&address), program_account(owner, data)).unwrap();
+    address
+}
+
+fn pyth_receiver() -> Pubkey {
+    pk(&tr::price::PYTH_RECEIVER)
+}
+
+/// Ask to pay SOL, handing over a price account when there is one.
+fn pay_sol_priced(ctx: &mut DWalletTestContext, o: &Org, amount: u128, price: Option<&Pubkey>) -> Result<tr::Payment, String> {
+    let org: tr::Org = read(ctx, &o.org);
+    let payment = pda(&[b"payment", o.org.as_ref(), &org.payment_count.to_le_bytes()]);
+    let payer = ctx.clone_payer();
+    let extra = price.map(|p| AccountMeta::new_readonly(pubkey_to_address(p), false)).into_iter().collect();
+    send(
+        ctx,
+        &[&o.admin],
+        &[ix(
+            tr::accounts::ProposePayment {
+                org: apk(&o.org),
+                wallet: apk(&o.sol_wallet),
+                payment: apk(&payment),
+                proposer: kp(&o.admin),
+                payer: kp(&payer),
+                system_program: anchor_lang::system_program::ID,
+            },
+            tr::instruction::ProposePayment { args: propose_args(tr::CHAIN_SOLANA, &SOL_RECIPIENT, amount) },
+            extra,
+        )],
+    )?;
+    Ok(read(ctx, &payment))
+}
+
+fn dollar_limit(dollars: u128) -> tr::Rule {
+    tr::Rule {
+        kind: tr::rules::KIND_AMOUNT_ABOVE,
+        chains: 0b001,
+        outcome: tr::rules::OUTCOME_BLOCK,
+        approvals: 0,
+        delay_seconds: tr::rules::UNIT_DOLLARS,
+        period_seconds: 0,
+        limits: [dollars * USD, 0, 0],
+        name: name("No payment over $50"),
+    }
+}
+
+fn dollar_spending_limit(dollars: u128) -> tr::Rule {
+    let mut rule = spending_rule(DAY);
+    rule.chains = 0b001;
+    rule.delay_seconds = tr::rules::UNIT_DOLLARS;
+    rule.limits = [dollars * USD, 0, 0];
+    rule.name = name("At most $100 a day");
+    rule
+}
+
+#[test]
+fn a_dollar_limit_values_the_payment_at_the_price_handed_over() {
+    let (mut ctx, o) = setup();
+    set_clock(&mut ctx, 1_796_256_000);
+    add_rule(&mut ctx, &o, dollar_limit(50)).unwrap(); // rule 3
+    let price = set_price(&mut ctx, &pyth_receiver(), SOL_USD_FEED, 100, 30);
+
+    // At $100 a coin, 0.4 SOL is $40 and 0.6 SOL is $60.
+    assert_eq!(pay_sol_priced(&mut ctx, &o, 4 * SOL / 10, Some(&price)).unwrap().status, tr::STATUS_READY);
+    let p = pay_sol_priced(&mut ctx, &o, 6 * SOL / 10, Some(&price)).unwrap();
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(p.limit_resets_at, 0);
+
+    // The same 0.6 SOL passes once the coin costs $80: it is then $48.
+    let price = set_price(&mut ctx, &pyth_receiver(), SOL_USD_FEED, 80, 30);
+    assert_eq!(pay_sol_priced(&mut ctx, &o, 6 * SOL / 10, Some(&price)).unwrap().status, tr::STATUS_READY);
+}
+
+#[test]
+fn a_dollar_limit_blocks_when_the_price_is_missing_or_over_ten_minutes_old() {
+    let (mut ctx, o) = setup();
+    set_clock(&mut ctx, 1_796_256_000);
+    add_rule(&mut ctx, &o, dollar_limit(50)).unwrap(); // rule 3
+
+    // No price at all: even a tiny payment is blocked, and the payment says why.
+    let p = pay_sol_priced(&mut ctx, &o, SOL / 100, None).unwrap();
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(p.limit_resets_at, tr::rules::NO_PRICE);
+
+    // Ten minutes old is used; one second more is not.
+    let price = set_price(&mut ctx, &pyth_receiver(), SOL_USD_FEED, 100, 600);
+    assert_eq!(pay_sol_priced(&mut ctx, &o, SOL / 100, Some(&price)).unwrap().status, tr::STATUS_READY);
+    let price = set_price(&mut ctx, &pyth_receiver(), SOL_USD_FEED, 100, 601);
+    let p = pay_sol_priced(&mut ctx, &o, SOL / 100, Some(&price)).unwrap();
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_resets_at, tr::rules::NO_PRICE);
+
+    // A rule that blocks earlier in the list still decides first.
+    let p = pay_sol_priced(&mut ctx, &o, 11 * SOL, None).unwrap();
+    assert_eq!(p.rule_index, 1);
+    assert_eq!(p.limit_resets_at, 0);
+}
+
+#[test]
+fn a_price_that_pyth_did_not_verify_is_refused() {
+    let (mut ctx, o) = setup();
+    set_clock(&mut ctx, 1_796_256_000);
+    add_rule(&mut ctx, &o, dollar_limit(50)).unwrap();
+    let refused = err_code(tr::TreasuryError::NotAPythPrice);
+
+    // An account with the right contents that Pyth's program does not own:
+    // anyone could have written a price of one dollar into it.
+    let payer = keypair_pubkey(&ctx.clone_payer());
+    let forged = set_price(&mut ctx, &payer, SOL_USD_FEED, 1, 30);
+    expect_error(pay_sol_priced(&mut ctx, &o, 6 * SOL / 10, Some(&forged)).map(|_| ()), refused);
+    // A real price for another coin.
+    let eth = set_price(&mut ctx, &pyth_receiver(), ETH_USD_FEED, 1, 30);
+    expect_error(pay_sol_priced(&mut ctx, &o, 6 * SOL / 10, Some(&eth)).map(|_| ()), refused);
+}
+
+#[test]
+fn a_dollar_spending_limit_adds_up_dollars_and_gives_them_back() {
+    let (mut ctx, o) = setup();
+    set_clock(&mut ctx, 1_796_256_000);
+    add_rule(&mut ctx, &o, dollar_spending_limit(100)).unwrap(); // rule 3
+    add_rule(&mut ctx, &o, time_lock_rule(HOUR)).unwrap();
+    let spent = |ctx: &DWalletTestContext| {
+        let org: tr::Org = read(ctx, &o.org);
+        org.spending[3].spent[0]
+    };
+
+    // 0.6 SOL at $100 counts as $60.
+    let price = set_price(&mut ctx, &pyth_receiver(), SOL_USD_FEED, 100, 30);
+    let first = pay_sol_priced(&mut ctx, &o, 6 * SOL / 10, Some(&price)).unwrap();
+    assert_eq!(first.spend_mask, 0b1000);
+    assert_eq!(first.limit_left, 60 * USD);
+    assert_eq!(spent(&ctx), 60 * USD);
+
+    // The coin doubles to $200: 0.3 SOL is now $60, over the $40 that is left.
+    let price = set_price(&mut ctx, &pyth_receiver(), SOL_USD_FEED, 200, 30);
+    let p = pay_sol_priced(&mut ctx, &o, 3 * SOL / 10, Some(&price)).unwrap();
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.rule_index, 3);
+    assert_eq!(p.limit_left, 40 * USD);
+    assert!(p.limit_resets_at > 0);
+    // 0.2 SOL is $40 and fits exactly.
+    assert_eq!(pay_sol_priced(&mut ctx, &o, 2 * SOL / 10, Some(&price)).unwrap().status, tr::STATUS_READY);
+    assert_eq!(spent(&ctx), 100 * USD);
+
+    // Without a price the limit cannot count the payment: blocked.
+    let p = pay_sol_priced(&mut ctx, &o, SOL / 100, None).unwrap();
+    assert_eq!(p.status, tr::STATUS_BLOCKED);
+    assert_eq!(p.limit_resets_at, tr::rules::NO_PRICE);
+
+    // Cancelling the first payment gives back the $60 counted for it, not
+    // the $120 its 0.6 SOL is worth now.
+    let org: tr::Org = read(&ctx, &o.org);
+    let first_address = pda(&[b"payment", o.org.as_ref(), &(org.payment_count - 4).to_le_bytes()]);
+    cancel_with_key(&mut ctx, &o, &o.carol, &first_address).unwrap();
+    assert_eq!(spent(&ctx), 40 * USD);
+}
+
+#[test]
+fn dollar_limit_rules_are_checked() {
+    let (mut ctx, o) = setup();
+    let invalid = err_code(tr::TreasuryError::InvalidRule);
+    // Only limits can be in dollars, and 1 is the only mark for it.
+    let mut odd = dollar_limit(50);
+    odd.delay_seconds = 2;
+    expect_error(add_rule(&mut ctx, &o, odd), invalid);
+    let mut approval = dollar_limit(50);
+    approval.outcome = tr::rules::OUTCOME_NEEDS_APPROVAL;
+    approval.approvals = 2;
+    expect_error(add_rule(&mut ctx, &o, approval), invalid);
+    add_rule(&mut ctx, &o, dollar_limit(50)).unwrap();
+    add_rule(&mut ctx, &o, dollar_spending_limit(100)).unwrap();
+
+    // Switching a spending limit from coins to dollars starts it from zero.
+    let (mut ctx, o) = setup();
+    add_rule(&mut ctx, &o, spending_rule(DAY)).unwrap();
+    pay_sol(&mut ctx, &o, 5 * SOL / 10);
+    let org: tr::Org = read(&ctx, &o.org);
+    let mut rules: Vec<tr::Rule> = org.rules[..org.rule_count as usize].to_vec();
+    rules[3].delay_seconds = tr::rules::UNIT_DOLLARS;
+    admin_action(&mut ctx, &o, &o.admin, tr::instruction::SetRules { new_rules: rules }).unwrap();
+    let org: tr::Org = read(&ctx, &o.org);
+    assert_eq!(org.spending[3].spent[0], 0);
 }

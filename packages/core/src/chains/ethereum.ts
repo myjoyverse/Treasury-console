@@ -9,7 +9,10 @@ import { getAddress, isAddress, serializeTransaction, type TransactionSerializab
 
 export const SEPOLIA_CHAIN_ID = 11155111;
 export const SEPOLIA_RPC = 'https://ethereum-sepolia-rpc.publicnode.com';
-export const ETH_TRANSFER_GAS = 21_000n;
+/** The most gas the rules program lets a transfer have. */
+export const ETH_MAX_GAS = 500_000n;
+/** The fee cap the rules program enforces: max fee per gas times gas limit, in wei (0.005 ETH). */
+export const ETH_FEE_CAP_WEI = 5_000_000_000_000_000n;
 
 /** The Ethereum address of a compressed secp256k1 public key. */
 export function ethereumAddress(compressedPublicKey: Uint8Array): `0x${string}` {

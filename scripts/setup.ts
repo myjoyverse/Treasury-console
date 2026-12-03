@@ -141,6 +141,8 @@ if (programDeployed && previous?.programId === programId.toBase58() && previous.
 		paths.programSo,
 	]);
 	ok('Deployed');
+	// Record it now, so a later step failing does not cause a second upload.
+	if (previous) writeJson(paths.deployment, { ...previous, programId: programId.toBase58(), programHash });
 }
 
 // ── 4. The deployment record, and pre-alpha wipes ──

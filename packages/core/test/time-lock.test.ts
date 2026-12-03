@@ -28,21 +28,21 @@ describe('time lock', () => {
 	});
 
 	it('adds to the deciding rule, and the longest wait wins', () => {
-		expect(P.previewDecision(org, 'solana', supplier, sol(0.1))).toMatchObject({ outcome: 'allow', timeLock: null });
-		expect(P.previewDecision(org, 'solana', supplier, sol(0.6))).toMatchObject({
+		expect(P.previewDecision(org, 0, 'solana', supplier, sol(0.1))).toMatchObject({ outcome: 'allow', timeLock: null });
+		expect(P.previewDecision(org, 0, 'solana', supplier, sol(0.6))).toMatchObject({
 			outcome: 'allow',
 			timeLock: { seconds: 3600, ruleName: 'Wait an hour' },
 		});
-		expect(P.previewDecision(org, 'solana', supplier, sol(2))).toMatchObject({
+		expect(P.previewDecision(org, 0, 'solana', supplier, sol(2))).toMatchObject({
 			outcome: 'needs-approval',
 			ruleName: 'Two above 1 SOL',
 			timeLock: { seconds: 3600 },
 		});
-		expect(P.previewDecision(org, 'solana', supplier, sol(6))).toMatchObject({ timeLock: { seconds: 86400, ruleName: 'Wait a day' } });
+		expect(P.previewDecision(org, 0, 'solana', supplier, sol(6))).toMatchObject({ timeLock: { seconds: 86400, ruleName: 'Wait a day' } });
 	});
 
 	it('does not apply to a blocked payment', () => {
-		expect(P.previewDecision(org, 'solana', stranger, sol(6))).toMatchObject({ outcome: 'block', ruleName: 'Approved only', timeLock: null });
+		expect(P.previewDecision(org, 0, 'solana', stranger, sol(6))).toMatchObject({ outcome: 'block', ruleName: 'Approved only', timeLock: null });
 	});
 
 	it('words a wait plainly', () => {

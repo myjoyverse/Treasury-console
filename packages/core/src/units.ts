@@ -35,3 +35,22 @@ export function fromBaseUnits(chain: Chain, value: bigint): string {
 export function formatAmount(chain: Chain, amount: string): string {
 	return `${amount} ${SYMBOL[chain]}`;
 }
+
+/** Dollar limits are stored in millionths of a dollar. */
+const DOLLAR_DECIMALS = 6;
+
+/** "99.5" dollars -> 99500000n millionths. Throws on anything but a plain decimal. */
+export function toDollarUnits(amount: string): bigint {
+	const text = amount.trim();
+	if (!/^\d+(\.\d+)?$/.test(text)) throw new Error(`"${amount}" is not an amount`);
+	const [whole, fraction = ''] = text.split('.');
+	if (fraction.length > DOLLAR_DECIMALS) throw new Error(`A dollar amount has at most ${DOLLAR_DECIMALS} decimal places`);
+	return BigInt(whole) * 10n ** BigInt(DOLLAR_DECIMALS) + BigInt(fraction.padEnd(DOLLAR_DECIMALS, '0') || '0');
+}
+
+/** 99500000n millionths -> "99.5". */
+export function fromDollarUnits(value: bigint): string {
+	const scale = 10n ** BigInt(DOLLAR_DECIMALS);
+	const fraction = (value % scale).toString().padStart(DOLLAR_DECIMALS, '0').replace(/0+$/, '');
+	return fraction ? `${value / scale}.${fraction}` : (value / scale).toString();
+}

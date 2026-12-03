@@ -42,8 +42,32 @@ export async function ethFees(rpc: string): Promise<{ maxFeePerGas: bigint; maxP
 	return { maxFeePerGas: BigInt(block.baseFeePerGas) * 2n + priority, maxPriorityFeePerGas: priority };
 }
 
+/**
+ * The gas a transfer needs right now, with a fifth on top. It is not a fixed
+ * number: it depends on the network's gas schedule and on whether the
+ * recipient's account already exists.
+ */
+export async function ethTransferGas(rpc: string, from: string, to: string, value: bigint): Promise<bigint> {
+	const estimate = BigInt(await jsonRpc<string>(rpc, 'eth_estimateGas', [{ from, to, value: `0x${value.toString(16)}` }]));
+	return (estimate * 12n) / 10n;
+}
+
 export async function ethBroadcast(rpc: string, signedHex: string): Promise<string> {
 	return jsonRpc<string>(rpc, 'eth_sendRawTransaction', [signedHex]);
+}
+
+/**
+ * Whether a broadcast transfer went through: true or false once it is in a
+ * block, null if it is not in one after `waitMs`.
+ */
+export async function ethSucceeded(rpc: string, hash: string, waitMs = 90_000): Promise<boolean | null> {
+	const until = Date.now() + waitMs;
+	for (;;) {
+		const receipt = await jsonRpc<{ status: string } | null>(rpc, 'eth_getTransactionReceipt', [hash]);
+		if (receipt) return receipt.status === '0x1';
+		if (Date.now() > until) return null;
+		await new Promise((r) => setTimeout(r, 4000));
+	}
 }
 
 // ── Bitcoin (mempool.space testnet4) ──
